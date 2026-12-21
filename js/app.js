@@ -84,6 +84,8 @@ async function boot() {
     }
     S.games.sort((a, b) => b.end - a.end);
   }
+  // الخطة الشخصية (أكتبها أنا من تحليل مبارياتك)
+  try { const r = await fetch('data/plan.json'); if (r.ok) { const pl = await r.json(); if (S.user && pl.user?.toLowerCase() === S.user.toLowerCase()) S.myPlan = pl; } } catch {}
   if (!S.games.length) {
     S.demo = true;
     const b = await loadBundled('demo', 'demo_player');
@@ -502,6 +504,79 @@ function insightsView(v) {
 function weekKey() { const d = new Date(); const day = (d.getDay() + 1) % 7; d.setDate(d.getDate() - day); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; }
 function plan(v) {
   if (needData(v)) return;
+  if (S.myPlan && location.hash !== '#plan-auto') return myPlan(v);
+  autoPlan(v);
+}
+
+// قياس الأهداف على المباريات من بداية الخطة
+function planMetric(k, since) {
+  const gs = S.games.filter(g => g.end >= since);
+  const rapid = gs.filter(g => g.tclass === 'rapid');
+  switch (k) {
+    case 'rapid': { const r = [...S.games].filter(g => g.tclass === 'rapid' && g.myElo).sort((a, b) => b.end - a.end)[0]; return r && r.end >= since ? r.myElo : null; }
+    case 'bpg': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].counts.blunder, 0) / an.length, n: an.length } : null; }
+    case 'rapidTimeout': { const L = rapid.filter(g => g.res === 'loss'); return L.length ? { v: (L.filter(g => g.term === 'timeout').length / L.length) * 100, n: L.length } : null; }
+    case 'bullet': return gs.filter(g => g.tclass === 'bullet').length;
+    case 'nf3': return gs.filter(g => g.color === 'w' && g.sans[0] === 'Nf3').length;
+    case 'blackE5': { const x = gs.filter(g => g.color === 'b' && g.sans[0] === 'e4' && g.sans[1] === 'e5'); return x.length ? { v: ((x.filter(g => g.res === 'win').length + x.filter(g => g.res === 'draw').length / 2) / x.length) * 100, n: x.length } : null; }
+  }
+  return null;
+}
+
+// نص عربي فيه نقلات شطرنج: نعزل النقلات عشان ما تنقلب مع اتجاه الكتابة
+const NOTA = /((?:\.{3})?[A-Za-z0-9][A-Za-z0-9.+#=\-]*(?:\s+(?:\.{3})?[A-Za-z0-9][A-Za-z0-9.+#=\-]*)*)/;
+const nota = t => String(t ?? '').split(NOTA).map((x, i) => (i % 2 ? `<bdi dir="ltr">${esc(x)}</bdi>` : esc(x))).join('');
+
+function myPlan(v) {
+  const P = S.myPlan;
+  const [y, m, d] = P.start.split('-').map(Number);
+  const since = P.startAt ? Date.parse(P.startAt) : new Date(y, m - 1, d).getTime();
+  const week = Math.max(1, Math.min(P.weeks, Math.floor((Date.now() - since) / 6048e5) + 1));
+  const started = Date.now() >= since;
+  const key = 'myplan:' + P.id, done = ls.get(key, {});
+  const total = P.plan.reduce((s, w) => s + w.tasks.length, 0), ticked = Object.values(done).filter(Boolean).length;
+  const newGames = S.games.filter(g => g.end >= since).length;
+  const show = (t, x) => {
+    if (x == null) return t.byClaude ? '<span class="mute small">أحسبه عند التحديث</span>' : '<span class="mute">—</span>';
+    const val = typeof x === 'object' ? x.v : x;
+    const ok = t.better === 'up' ? val >= t.target : val <= t.target;
+    return `<b class="${ok ? 'win' : ''}">${t.k === 'bpg' ? fmt1(val) : fmt(val)}${t.unit || ''}</b>${typeof x === 'object' && x.n ? ` <span class="mute small">(${x.n})</span>` : ''}`;
+  };
+  v.innerHTML = `
+  <h1>خطة التطوير</h1>
+  <section class="hero" style="grid-template-columns:minmax(0,1fr)">
+    <div>
+      <p class="mute">${esc(P.title)} · ${P.weeks} أسابيع من ${esc(P.start)}</p>
+      <h1 style="font-size:clamp(26px,3.4vw,38px)">${esc(P.goal)}</h1>
+      <div class="row" style="margin-top:14px;gap:8px">${P.plan.map(w => `<span class="tag" style="${w.w === week && started ? 'background:#81b64c;color:#fff;border-color:#81b64c' : 'background:#ffffff14;color:#ecebe8;border-color:#ffffff22'}">الأسبوع ${w.w}: ${nota(w.focus)}</span>`).join('')}</div>
+      <div class="meter" style="margin-top:16px;background:#ffffff22;max-width:520px"><i style="width:${pct(ticked, total)}%"></i></div>
+      <p class="small mute" style="margin-top:6px">${ticked} من ${total} مهمة خلصت</p>
+    </div>
+  </section>
+
+  <section class="sec grid g2">
+    <div class="card"><h2>ليش هذي الخطة</h2><ul class="sw weak">${P.why.map(t => `<li><span style="color:var(--ink)">${nota(t)}</span></li>`).join('')}</ul></div>
+    <div class="card"><h2>روتينك اليومي</h2><ul class="sw">${P.routine.map(t => `<li><b>${nota(t)}</b></li>`).join('')}</ul>
+      <h2 style="margin-top:20px">قواعدك قبل كل نقلة</h2><ol style="padding-inline-start:20px;margin:0">${P.rules.map(t => `<li style="padding:4px 0">${nota(t)}</li>`).join('')}</ol></div>
+  </section>
+
+  <section class="sec"><h2>الأسابيع</h2><div class="week">${P.plan.map(w => `<div class="day" style="${w.w === week && started ? 'border:2px solid #81b64c' : ''}"><h3>الأسبوع ${w.w}${w.w === week && started ? '<span class="tag" style="background:#81b64c;color:#fff;border-color:#81b64c">الحين</span>' : ''}</h3><p class="small mute" style="margin:0 0 6px">${nota(w.focus)}</p>${w.tasks.map((t, j) => `<label><input type="checkbox" data-k="${w.w}-${j}" ${done[`${w.w}-${j}`] ? 'checked' : ''}><span>${nota(t)}</span></label>`).join('')}</div>`).join('')}</div></section>
+
+  <section class="sec card"><h2>الأهداف</h2>
+    <p class="small mute">«الحين» محسوب من مبارياتك بعد ${esc(P.start)}${newGames ? ` (${newGames} مباراة)` : ''}. لما تبي تحديث، قول لـ Claude «حدّث بياناتي».</p>
+    <table class="stack"><thead><tr><th>الهدف</th><th class="num">قبل الخطة</th><th class="num">المطلوب</th><th class="num">الحين</th></tr></thead>
+    <tbody>${P.targets.map(t => `<tr><td>${nota(t.label)}</td><td class="num">${t.base == null ? '—' : esc(t.base) + (t.unit || '')}</td><td class="num">${esc(t.target)}${t.unit || ''}</td><td class="num">${show(t, planMetric(t.k, since))}</td></tr>`).join('')}</tbody></table>
+  </section>
+
+  <section class="sec card"><h2>افتتاحياتك</h2>
+    <div class="grid g3">${P.repertoire.map(r => `<div><span class="tag">${nota(r.side)}</span><p style="margin:8px 0 4px;font-weight:700">${nota(r.line)}</p><p class="small mute">${nota(r.note)}</p></div>`).join('')}</div>
+    <p style="margin-top:12px"><a href="#analysis">جرّبها في التحليل الحر</a></p>
+  </section>
+  <p class="small mute sec"><a href="#plan-auto">الخطة التلقائية</a> (تتولد من نقاط ضعفك بدون تعديل مني)</p>`;
+  $$('.day input', v).forEach(c => (c.onchange = () => { done[c.dataset.k] = c.checked; ls.set(key, done); if (c.checked) play('correct'); route(); }));
+}
+
+function autoPlan(v) {
   const I = insights();
   const tcs = Object.keys(I.byClass).filter(k => k !== 'daily');
   const cfg = ls.get('plancfg', {});
