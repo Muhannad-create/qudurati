@@ -38,7 +38,8 @@ const dirty = () => { S.insights = null; };
 async function loadBundled(base, user) {
   try {
     const [pgn, an] = await Promise.all([
-      fetch(`data/${base}.pgn`).then(r => (r.ok ? r.text() : '')),
+      // ملفات .pgn ما تنخدم في كل مكان، فنحفظ المباريات كـ JSON: مصفوفة نصوص PGN
+      fetch(`data/${base}-games.json`).then(r => (r.ok ? r.json() : [])).then(a => a.join('\n\n')).catch(() => ''),
       fetch(`data/${base}-analysis.json`).then(r => (r.ok ? r.json() : {})).catch(() => ({})),
     ]);
     return { games: pgn ? importPgnText(pgn, user) : [], analyses: an };

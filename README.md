@@ -22,7 +22,7 @@ python3 -m http.server 8000
 cd tools && npm install
 node analyze.mjs ../data/me.pgn <username> ../data/me-analysis.json 14
 ```
-ثم `data/manifest.json`:
+ثم حوّل الملف إلى `data/me-games.json` (مصفوفة نصوص PGN) واكتب `data/manifest.json`:
 ```json
 { "user": "<username>", "base": "me" }
 ```
