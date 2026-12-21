@@ -110,7 +110,7 @@ export function normalize(pgn, me, extra = {}) {
   if (!opening && h.ECOUrl) opening = decodeURIComponent(h.ECOUrl.split('/').pop()).replace(/-/g, ' ');
   const url = extra.url || h.Link || '';
   return {
-    id: url ? url.split('/').filter(Boolean).pop() : hash(white + black + date + time + sans.join('')),
+    id: (h.Link || url) ? (h.Link || url).split('/').filter(Boolean).pop() : hash(white + black + date + time + sans.join('')),
     url, end, tc, base: base || 0, inc: inc || 0,
     tclass: extra.time_class || timeClassOf(tc), rated: extra.rated ?? true,
     white, black, wElo: +h.WhiteElo || null, bElo: +h.BlackElo || null,
@@ -167,6 +167,17 @@ export async function fetchAllGames(user, cache, onProgress) {
   }
   onProgress?.(archives.length, archives.length, '');
   return out;
+}
+
+// آخر شهرين بس (للتحديث السريع بعد ما تلعب)
+export async function fetchRecent(user) {
+  const u = user.toLowerCase();
+  const [{ archives }, st] = await Promise.all([getJSON(API + u + '/games/archives'), getJSON(API + u + '/stats').catch(() => null)]);
+  const games = [];
+  for (const url of archives.slice(-2)) { const { games: gs } = await getJSON(url); games.push(...gs.map(g => fromApiGame(g, user)).filter(Boolean)); }
+  let stats = null;
+  if (st) { stats = {}; for (const k of ['bullet', 'blitz', 'rapid', 'daily']) { const x = st['chess_' + k]?.last?.rating; if (x) stats[k] = x; } }
+  return { games, stats };
 }
 
 export function importPgnText(text, me) {

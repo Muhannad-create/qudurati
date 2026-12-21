@@ -5,7 +5,7 @@ import { Board, THEMES, applyTheme, classIcon } from './board.js';
 import { play, moveSound, soundPrefs } from './sound.js';
 import { Engine, analyzeGame } from './engine.js';
 import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct, moverPct, fenKey, toLite, fromLite } from './review.js';
-import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, monthPgnUrl } from './data.js';
+import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, fetchRecent, monthPgnUrl } from './data.js';
 import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
 import { openingLessons, repertoire } from './openings.js';
 import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
@@ -105,8 +105,44 @@ async function boot() {
     for (const [id, a] of Object.entries(b.analyses)) S.analyses[id] = { id, ...a };
   }
   updateChrome();
+  $('#syncBtn').onclick = () => syncNow(false);
   addEventListener('hashchange', route);
   route();
+  // مزامنة تلقائية مع chess.com: أول ما تفتح الموقع، وكل 3 دقايق والصفحة مفتوحة
+  if (!S.demo && S.user) {
+    syncNow(true);
+    setInterval(() => { if (document.visibilityState === 'visible') syncNow(true); }, 180000);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && Date.now() - (S.lastSync || 0) > 60000) syncNow(true); });
+  }
+}
+
+// يجيب آخر مبارياتك من chess.com ويحللها على طول
+async function syncNow(quiet) {
+  if (S.syncing || S.demo || !S.user) return;
+  const btn = $('#syncBtn'), lab = $('#syncTxt');
+  S.syncing = true; btn.hidden = false; btn.classList.add('spin'); lab.textContent = 'أحدّث…';
+  try {
+    if (S.apiOk === undefined) S.apiOk = await canReachApi(S.user);
+    if (!S.apiOk) { lab.textContent = 'التحديث التلقائي يحتاج نسخة الموقع المستضافة'; btn.classList.remove('spin'); btn.title = 'هذي النسخة (رابط Claude) ما يسمح لها المتصفح تتصل بـ chess.com'; return; }
+    const have = new Set(S.games.map(g => g.id));
+    const { games, stats } = await fetchRecent(S.user);
+    if (stats) { S.stats = stats; idb.set('stats:' + S.user.toLowerCase(), stats); }
+    const fresh = games.filter(g => !have.has(g.id));
+    S.lastSync = Date.now();
+    if (fresh.length) {
+      mergeGames(fresh); await saveGames();
+      fresh.sort((a, b) => b.end - a.end);
+      enqueue(fresh.slice(0, 15).map(g => g.id), true);
+      const g = fresh[0];
+      toast(`جبت ${fresh.length} مباراة جديدة. آخر وحدة ضد ${g.opp} (${{ win: 'فوز', loss: 'خسارة', draw: 'تعادل' }[g.res]}). جاري تحليلها…`, 5000);
+      const name = (location.hash.slice(1) || 'home').split('-')[0];
+      if (['home', 'games', 'insights'].includes(name)) route();
+    } else if (!quiet) toast('ما في مباريات جديدة');
+    lab.textContent = 'محدّث ' + new Date().toLocaleTimeString('ar', { hour: 'numeric', minute: '2-digit' });
+  } catch (e) {
+    lab.textContent = 'تعذّر التحديث';
+    if (!quiet) toast('ما قدرت أوصل chess.com. جرّب بعد شوي.');
+  } finally { S.syncing = false; btn.classList.remove('spin'); }
 }
 
 function updateChrome() {
