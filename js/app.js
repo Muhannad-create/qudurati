@@ -4,7 +4,7 @@ import { $, $$, esc, fmt, fmt1, fmtDate, fmtClock, ls, idb, toast, pct } from '.
 import { Board, THEMES, applyTheme, classIcon } from './board.js';
 import { play, moveSound, soundPrefs } from './sound.js';
 import { Engine, analyzeGame } from './engine.js';
-import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct, moverPct, fenKey } from './review.js';
+import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct, moverPct, fenKey, toLite, fromLite } from './review.js';
 import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, monthPgnUrl } from './data.js';
 import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
 
@@ -27,10 +27,18 @@ function review(id) {
   if (!g || !a) return null;
   return (S.reviews[id] = classifyGame(g.sans, unpack(a.evals), getBook()));
 }
+// المراجعة الخفيفة: محفوظة مع التحليل، وإذا ما كانت موجودة نحسبها مرة وحدة
+const liteCache = {};
+function lite(id) {
+  if (liteCache[id]) return liteCache[id];
+  const a = S.analyses[id]; if (!a) return null;
+  if (!a.lite) { const r = review(id); if (!r) return null; a.lite = toLite(r); }
+  return (liteCache[id] = fromLite(a.lite));
+}
 function insights() {
   if (S.insights) return S.insights;
   const rv = {};
-  for (const g of S.games) { const r = review(g.id); if (r) rv[g.id] = r; }
+  for (const g of S.games) { const r = lite(g.id); if (r) rv[g.id] = r; }
   return (S.insights = computeInsights(S.games, rv));
 }
 const dirty = () => { S.insights = null; };
@@ -39,10 +47,14 @@ async function loadBundled(base, user) {
   try {
     const [pgn, an] = await Promise.all([
       // ملفات .pgn ما تنخدم في كل مكان، فنحفظ المباريات كـ JSON: مصفوفة نصوص PGN
-      fetch(`data/${base}-games.json`).then(r => (r.ok ? r.json() : [])).then(a => a.join('\n\n')).catch(() => ''),
+      fetch(`data/${base}-games.json`).then(r => (r.ok ? r.json() : [])).catch(() => []),
       fetch(`data/${base}-analysis.json`).then(r => (r.ok ? r.json() : {})).catch(() => ({})),
     ]);
-    return { games: pgn ? importPgnText(pgn, user) : [], analyses: an };
+    // الملف إما نصوص PGN، أو مباريات جاهزة (أسرع بكثير في الفتح)
+    const games = pgn.filter(x => typeof x === 'object' && x && x.id && Array.isArray(x.sans));
+    const texts = pgn.filter(x => typeof x === 'string');
+    if (texts.length) games.push(...importPgnText(texts.join('\n\n'), user));
+    return { games, analyses: an };
   } catch { return { games: [], analyses: {} }; }
 }
 
@@ -114,7 +126,8 @@ async function runQueue() {
     });
     if (!evals) break;
     const a = { id, depth: S.prefs.depth, evals: pack(evals) };
-    S.analyses[id] = a; delete S.reviews[id]; dirty();
+    S.analyses[id] = a; delete S.reviews[id]; delete liteCache[id]; dirty();
+    const rr = review(id); if (rr) a.lite = toLite(rr);
     if (!S.demo) idb.set('an:' + id, a);
     done++;
     document.dispatchEvent(new CustomEvent('analyzed', { detail: id }));
@@ -143,7 +156,7 @@ const RES_AR = { win: 'ف', loss: 'خ', draw: 'ت' };
 const resBadge = r => `<span class="res ${r}" title="${{ win: 'فوز', loss: 'خسارة', draw: 'تعادل' }[r]}">${RES_AR[r]}</span>`;
 const wdlBar = o => o.n ? `<div class="wdl" title="فوز ${o.w} · تعادل ${o.d} · خسارة ${o.l}"><i class="w" style="width:${pct(o.w, o.n)}%"></i><i class="d" style="width:${pct(o.d, o.n)}%"></i><i class="l" style="width:${pct(o.l, o.n)}%"></i></div>` : '';
 const TC_COLOR = { rapid: '#81b64c', blitz: '#f0c02f', bullet: '#e8432f', daily: '#5b8bb4' };
-const myAcc = g => { const r = review(g.id); return r ? r.sum[g.color].acc : g.acc; };
+const myAcc = g => { const r = S.analyses[g.id] ? lite(g.id) : null; return r ? r.sum[g.color].acc : g.acc; };
 
 function needData(v) {
   if (S.games.length) return false;
@@ -532,12 +545,14 @@ function plan(v) {
 function puzzleList() {
   const out = [];
   for (const g of S.games) {
-    const r = review(g.id); if (!r) continue;
-    for (const m of r.moves) if (m.color === g.color && ['blunder', 'mistake', 'miss'].includes(m.cls) && m.bestUci && m.epBest >= 45) {
-      const a = S.analyses[g.id].evals[m.ply];
+    const r = lite(g.id); if (!r) continue;
+    for (const m of r.bad) {
+      const color = m.p % 2 ? 'b' : 'w';
+      if (color !== g.color || !m.b || m.e < 45) continue;
+      const a = S.analyses[g.id].evals[m.p];
       const alt = a?.[1]; const second = alt && alt[3] ? alt[3].split(' ')[0] : null;
-      const secondOk = second && Math.abs(moverPct({ cp: alt[0] ?? undefined, mate: alt[1] ?? undefined }, m.color) - m.epBest) <= 3;
-      out.push({ id: g.id + ':' + m.ply, gid: g.id, fen: m.fenBefore, best: m.bestUci, alt: secondOk ? second : null, played: m.san, cls: m.cls, color: m.color, opp: g.opp, phase: m.phase });
+      const secondOk = second && Math.abs(moverPct({ cp: alt[0] ?? undefined, mate: alt[1] ?? undefined }, color) - m.e) <= 3;
+      out.push({ id: g.id + ':' + m.p, gid: g.id, fen: m.f, best: m.b, alt: secondOk ? second : null, played: m.s, cls: m.c, color, opp: g.opp });
     }
   }
   return out;

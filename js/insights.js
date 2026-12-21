@@ -139,7 +139,7 @@ function strengthsWeaknesses(I) {
         W.push({ area: worst[0] === 'open' ? 'opening' : worst[0] === 'end' ? 'endgame' : 'middlegame', sev: worst[1].badRate || 5, t: `أضعف مرحلة عندك: ${PH[worst[0]]}`, d: `دقتك فيها ${worst[1].acc.toFixed(0)}%، وتغلط غلطة كبيرة كل ${worst[1].badRate ? Math.round(100 / worst[1].badRate) : '—'} نقلة تقريباً.` });
       }
     }
-    if (E.blunderPerGame >= 1) W.push({ area: 'tactics', sev: 10 + E.blunderPerGame * 3, t: 'أخطاء فادحة كثيرة', d: `معدلك ${E.blunderPerGame.toFixed(1)} خطأ فادح في كل مباراة. أغلب النقاط تضيع هنا، مو في الاستراتيجية.` });
+    if (E.blunderPerGame >= 1) W.push({ area: 'tactics', sev: 10 + E.blunderPerGame * 4, t: 'أخطاء فادحة كثيرة', d: `معدلك ${E.blunderPerGame.toFixed(1)} خطأ فادح في كل مباراة. أغلب النقاط تضيع هنا، مو في الاستراتيجية.` });
     else if (E.n >= 5 && E.blunderPerGame < 0.5) S.push({ area: 'tactics', t: 'قليل الأخطاء الفادحة', d: `معدلك ${E.blunderPerGame.toFixed(1)} خطأ فادح في كل مباراة.` });
     if (E.missPerGame >= 0.5) W.push({ area: 'tactics', sev: 8 + E.missPerGame * 4, t: 'تضيّع فرص الخصم', d: `الخصم يغلط وما تستغل ${E.missPerGame.toFixed(1)} مرة كل مباراة. تحتاج تدور على التكتيك بعد كل نقلة للخصم.` });
     if (E.convert.of >= 3) {
@@ -158,18 +158,18 @@ function strengthsWeaknesses(I) {
   }
   const T = I.time;
   if (T?.n >= 5) {
-    if (T.timeoutLossShare >= 20) W.push({ area: 'time', sev: T.timeoutLossShare / 3, t: 'تخسر بالوقت', d: `${T.timeoutLossShare.toFixed(0)}% من خساراتك بسبب انتهاء الوقت.` });
+    if (T.timeoutLossShare >= 20) W.push({ area: 'time', sev: T.timeoutLossShare / 2, t: 'تخسر بالوقت', d: `${T.timeoutLossShare.toFixed(0)}% من خساراتك بسبب انتهاء الوقت.` });
     if (T.openUse >= 30) W.push({ area: 'time', sev: 6, t: 'تصرف وقت كثير في الافتتاح', d: `تستهلك ${T.openUse.toFixed(0)}% من وقتك في أول ١٠ نقلات.` });
     if (T.lowShare >= 35 && T.lowScore != null && T.normalScore != null && T.lowScore < T.normalScore - 10) W.push({ area: 'time', sev: 7, t: 'توصل لضيق الوقت كثير', d: `في ${T.lowShare.toFixed(0)}% من مبارياتك ينزل وقتك تحت ١٠%، ونتيجتك فيها ${T.lowScore.toFixed(0)}% بدل ${T.normalScore.toFixed(0)}%.` });
     if (T.timeoutLossShare < 8 && T.lowShare < 20) S.push({ area: 'time', t: 'تدير وقتك زين', d: `نادراً توصل لضيق الوقت (${T.lowShare.toFixed(0)}% من المباريات).` });
   }
   if (I.tilt?.after.n >= 6 && I.tilt.overall != null && I.tilt.after.s < I.tilt.overall - 8) W.push({ area: 'mental', sev: 6, t: 'تتأثر بعد الخسارة', d: `في المباراة اللي بعد الخسارة مباشرة نتيجتك ${I.tilt.after.s.toFixed(0)}% مقابل ${I.tilt.overall.toFixed(0)}% بشكل عام.` });
-  const ops = I.openings.filter(o => o.n >= 4);
+  const ops = I.openings.filter(o => o.n >= Math.max(4, Math.round(I.total.n * 0.01))); // نتجاهل الافتتاحيات اللي لعبتها مرات قليلة
   const good = ops.filter(o => o.s >= 60).sort((a, b) => b.s - a.s)[0];
   const bad = ops.filter(o => o.s <= 40).sort((a, b) => a.s - b.s)[0];
-  if (good) S.push({ area: 'opening', t: `افتتاحيتك القوية: ${good.name}`, d: `بـ${good.color === 'w' ? 'الأبيض' : 'الأسود'}: نتيجتك ${good.s.toFixed(0)}% في ${good.n} مباراة.` });
-  if (bad) W.push({ area: 'opening', sev: (50 - bad.s) / 2 + bad.n / 3, t: `افتتاحية تتعبك: ${bad.name}`, d: `بـ${bad.color === 'w' ? 'الأبيض' : 'الأسود'}: نتيجتك ${bad.s.toFixed(0)}% في ${bad.n} مباراة.`, op: bad });
-  if (I.short?.of >= 6 && I.short.n / I.short.of >= 0.3) W.push({ area: 'opening', sev: 7, t: 'خسارات سريعة', d: `${I.short.n} من ${I.short.of} خسارة انتهت قبل النقلة ٢٥. غالباً فخ أو خطأ مبكر في الافتتاح.` });
+  if (good) S.push({ area: 'opening', t: good.color === 'w' ? `افتتاحيتك القوية: ${good.name}` : `تلعب زين بالأسود في: ${good.name}`, d: `بـ${good.color === 'w' ? 'الأبيض' : 'الأسود'}: نتيجتك ${good.s.toFixed(0)}% في ${good.n} مباراة.` });
+  if (bad) W.push({ area: 'opening', sev: (50 - bad.s) / 2 + Math.min(bad.n, 40) / 10, t: bad.color === 'w' ? `افتتاحية تتعبك بالأبيض: ${bad.name}` : `تتعب بالأسود في: ${bad.name}`, d: `بـ${bad.color === 'w' ? 'الأبيض' : 'الأسود'}: نتيجتك ${bad.s.toFixed(0)}% في ${bad.n} مباراة.`, op: bad });
+  if (I.short?.of >= 6 && I.short.n / I.short.of >= 0.3) W.push({ area: 'opening', sev: 5 + (I.short.n / I.short.of) * 10, t: 'خسارات سريعة', d: `${I.short.n} من ${I.short.of} خسارة انتهت قبل النقلة ٢٥. غالباً فخ أو خطأ مبكر في الافتتاح.` });
   const { higher } = I.vsElo;
   if (higher?.n >= 5 && higher.s >= 40) S.push({ area: 'mental', t: 'تلعب زين ضد الأقوى منك', d: `نتيجتك ${higher.s.toFixed(0)}% ضد لاعبين تقييمهم أعلى منك.` });
   W.sort((a, b) => b.sev - a.sev);

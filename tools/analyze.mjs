@@ -4,9 +4,13 @@ import fs from 'fs';
 import { nodeEngine } from './node-engine.mjs';
 import { analyzeGame } from '../js/engine.js';
 import { importPgnText, setBook } from '../js/data.js';
-const [, , pgnFile, user, out, depthArg] = process.argv;
+const [, , pgnFile, user, out, depthArg, limitArg, shardArg] = process.argv;
 setBook(JSON.parse(fs.readFileSync(new URL('../data/book.json', import.meta.url))));
-const games = importPgnText(fs.readFileSync(pgnFile, 'utf8'), user);
+const raw = fs.readFileSync(pgnFile, 'utf8');
+// يقبل ملف PGN أو JSON (مصفوفة نصوص PGN). limit: أحدث N مباراة، shard: "i/k" لتقسيم الشغل على أكثر من عملية
+let games = importPgnText(pgnFile.endsWith('.json') ? JSON.parse(raw).join('\n\n') : raw, user).sort((a, b) => b.end - a.end);
+if (+limitArg) games = games.slice(0, +limitArg);
+if (shardArg) { const [i, k] = shardArg.split('/').map(Number); games = games.filter((_, j) => j % k === i); }
 const prev = fs.existsSync(out) ? JSON.parse(fs.readFileSync(out, 'utf8')) : {};
 const depth = +depthArg || 14;
 const e = nodeEngine();

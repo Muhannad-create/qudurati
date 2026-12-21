@@ -123,7 +123,7 @@ export function classifyGame(sans, evals, book, startFen) {
     // نقلة عبقرية: تضحية صحيحة (الأفضل أو قريبة جداً منه) ووضعك بعدها مو خاسر
     if ((cls === 'best' || cls === 'excellent') && epPlayed >= 50 && (epBest < 97 || best?.mate != null) && isSacrifice(c, mv)) cls = 'brilliant';
     // رائعة / الحركة الوحيدة: الأفضل، وثاني أفضل نقلة أسوأ بكثير
-    else if (cls === 'best' && !c.isCheckmate() && epSecond != null && (epBest - epSecond) >= 15 && epPlayed >= 35) {
+    else if (cls === 'best' && !c.isCheckmate() && epSecond != null && (epBest - epSecond) >= 20 && epSecond <= 60 && epPlayed >= 35) {
       const prev = moves[i - 1];
       const trivialRecapture = prev && prev.captured && prev.to === mv.to && mv.captured;
       if (!trivialRecapture) cls = 'great';
@@ -192,4 +192,20 @@ export function explain(m) {
     case 'miss': return `${m.san} فرصة ضائعة.${best ? ` كان عندك ${best}.` : ''}`;
     default: return `${m.san} ${name}.${best ? ` الأفضل كان ${best}.` : ''}`;
   }
+}
+
+// نسخة خفيفة من المراجعة (للإحصائيات والألغاز) عشان ما نعيد التصنيف لكل المباريات كل مرة
+const CODE = { brilliant: 'B', great: 'G', best: 'S', excellent: 'E', good: 'O', book: 'K', forced: 'F', inaccuracy: 'I', mistake: 'M', miss: 'X', blunder: 'L' };
+const DECODE = Object.fromEntries(Object.entries(CODE).map(([k, v]) => [v, k]));
+export function toLite(r, startColor = 'w') {
+  return {
+    sum: r.sum, c: r.moves.map(m => CODE[m.cls]).join(''), ph: r.moves.map(m => m.phase[0]).join(''),
+    ep: r.moves.map(m => Math.round(m.epPlayed)), eb: r.moves.map(m => Math.round(m.epBest)),
+    bad: r.moves.filter(m => m.cls === 'blunder' || m.cls === 'mistake' || m.cls === 'miss').map(m => ({ p: m.ply, f: m.fenBefore, b: m.bestUci, s: m.san, c: m.cls, e: Math.round(m.epBest) })),
+  };
+}
+const PHASE = { o: 'open', m: 'mid', e: 'end' };
+export function fromLite(L) {
+  const moves = [...L.c].map((ch, i) => ({ ply: i, color: i % 2 ? 'b' : 'w', cls: DECODE[ch], phase: PHASE[L.ph[i]], epPlayed: L.ep[i], epBest: L.eb[i] }));
+  return { sum: L.sum, moves, bad: L.bad };
 }
