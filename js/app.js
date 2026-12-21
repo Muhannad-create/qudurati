@@ -122,8 +122,13 @@ async function syncNow(quiet) {
   const btn = $('#syncBtn'), lab = $('#syncTxt');
   S.syncing = true; btn.hidden = false; btn.classList.add('spin'); lab.textContent = 'أحدّث…';
   try {
-    if (S.apiOk === undefined) S.apiOk = await canReachApi(S.user);
-    if (!S.apiOk) { lab.textContent = 'التحديث التلقائي يحتاج نسخة الموقع المستضافة'; btn.classList.remove('spin'); btn.title = 'هذي النسخة (رابط Claude) ما يسمح لها المتصفح تتصل بـ chess.com'; return; }
+    if (!S.apiOk) S.apiOk = await canReachApi(S.user);
+    if (!S.apiOk) {
+      const claude = /claude\.ai|claudeusercontent/.test(location.hostname) || location.hostname.includes('artifact');
+      lab.textContent = claude ? 'التحديث التلقائي في رابط GitHub بس' : 'chess.com ما رد، بحاول بعدين';
+      btn.title = claude ? 'افتح muhannad-create.github.io/qudurati عشان التحديث التلقائي' : 'اضغط عشان تحاول مرة ثانية';
+      btn.classList.remove('spin'); return;
+    }
     const have = new Set(S.games.map(g => g.id));
     const { games, stats } = await fetchRecent(S.user);
     if (stats) { S.stats = stats; idb.set('stats:' + S.user.toLowerCase(), stats); }
