@@ -8,6 +8,7 @@ import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct,
 import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, fetchRecent, monthPgnUrl } from './data.js';
 import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
 import { openingLessons, repertoire } from './openings.js';
+import { explainMistake, punish } from './explain.js';
 import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
 
 const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
@@ -353,6 +354,11 @@ function reviewView(v) {
   { const c = new Chess(); for (const s of g.sans) { c.move(s); fens.push(c.fen()); } }
   const n = g.sans.length;
   let p = n, explore = null; // explore: {chess, fens:[], base}
+  let tr = null, kmTab = 'me'; // tr: وضع «جرّب» {list, i, tries, solved, busy}
+  const BAD = ['blunder', 'mistake', 'miss'];
+  const whyCache = {};
+  const whyOf = m => whyCache[m.ply] || (whyCache[m.ply] = explainMistake(m, ev(m.ply), ev(m.ply + 1)));
+  const moveNo = m => `${Math.floor(m.ply / 2) + 1}${m.color === 'w' ? '.' : '...'}`;
   const top = g.color === 'w' ? 'b' : 'w';
   const name = c => (c === 'w' ? g.white : g.black), elo = c => (c === 'w' ? g.wElo : g.bElo);
   v.innerHTML = `
@@ -394,9 +400,11 @@ function reviewView(v) {
         <table class="summary"><tbody>${CLASS_ORDER.map(k => `<tr><td class="num">${sw.counts[k]}</td><td>${classIcon(k)} ${CLASSES[k].ar}</td><td class="num">${sb.counts[k]}</td></tr>`).join('')}</tbody></table></details>
       </div>
       <div class="coach" id="coach"></div>
+      <div class="card km" id="km"></div>
       <div class="lines" id="lines"></div>
       <div class="moves" id="mv"></div>`;
       evalGraph();
+      renderKM();
     }
     $('#nav').innerHTML = navButtons();
     $('#nav').onclick = e => { const k = e.target.closest('button')?.dataset.k; if (k) nav(k); };
@@ -404,7 +412,7 @@ function reviewView(v) {
       const m = r?.moves[i];
       return `${i % 2 === 0 ? `<span class="n">${i / 2 + 1}.</span>` : ''}<button type="button" data-p="${i + 1}">${m && S.prefs.icons ? classIcon(m.cls) : ''}${esc(s)}</button>`;
     }).join('');
-    $('#mv').onclick = e => { const b = e.target.closest('button[data-p]'); if (b) { explore = null; if (Math.abs(+b.dataset.p - p) > 1) board._shown = false; set(+b.dataset.p, false); } };
+    $('#mv').onclick = e => { const b = e.target.closest('button[data-p]'); if (b) { explore = null; if (tr) endTry(true); if (Math.abs(+b.dataset.p - p) > 1) board._shown = false; set(+b.dataset.p, false); } };
     set(p, false);
   }
 
@@ -454,7 +462,10 @@ function reviewView(v) {
     if (cb && box) { const t = cb.offsetTop; if (t < box.scrollTop || t > box.scrollTop + box.clientHeight - 36) box.scrollTop = t - box.clientHeight / 2; } else if (box && !p) box.scrollTop = 0;
     $('#eg')?._cur?.();
     if (r) {
-      $('#coach').innerHTML = m ? `${classIcon(m.cls)}<div><b style="color:${CLASSES[m.cls].color}">${CLASSES[m.cls].ar}</b><span>${esc(explain(m))}</span></div>` : `<div><b>بداية المباراة</b><span class="mute">استخدم الأسهم أو اضغط على أي نقلة.</span></div>`;
+      const W = m && BAD.includes(m.cls) ? whyOf(m) : null;
+      $('#coach').innerHTML = m ? `${classIcon(m.cls)}<div><b style="color:${CLASSES[m.cls].color}">${moveNo(m)} ${nota(m.san)} · ${CLASSES[m.cls].ar}</b>${W ? `${W.why.map(t => `<span class="why">${nota(t)}</span>`).join('')}${W.best ? `<span class="why best">${nota(W.best)}</span>` : ''}${m.color === g.color ? `<button type="button" class="sm" id="tryHere" style="margin-top:8px">جرّبها بنفسك</button>` : ''}` : `<span>${esc(explain(m))}</span>`}</div>` : `<div><b>بداية المباراة</b><span class="mute">استخدم الأسهم أو اضغط على أي نقلة.</span></div>`;
+      $('#coach').onclick = null;
+      if ($('#tryHere')) $('#tryHere').onclick = () => { const L = mineList(); startTry(L, Math.max(0, L.indexOf(m))); };
       const e = ev(p);
       $('#lines').innerHTML = (e?.lines || []).slice(0, S.prefs.lines).map(l => `<div><span class="ev">${evalText(l)}</span><span>${esc(pvToSan(fens[p], l.pv, 6).join(' '))}</span></div>`).join('');
     }
@@ -462,6 +473,7 @@ function reviewView(v) {
 
   // لما تحرك قطعة بنفسك: نطلع من المباراة ونحلل الموقف الجديد
   function userMove(mv, chess) {
+    if (tr) return tryMove(mv, chess);
     if (!explore) explore = { base: p, fens: [fens[p]] };
     explore.fens.push(chess.fen());
     board.show(chess.fen(), { lastMove: [mv.from, mv.to] });
@@ -479,8 +491,141 @@ function reviewView(v) {
     } });
   }
 
+  // ———— اللحظات الحاسمة ————
+  function mineList() { return r ? r.moves.filter(m => BAD.includes(m.cls) && m.color === g.color) : []; }
+  function theirList() { return r ? r.moves.filter(m => BAD.includes(m.cls) && m.color !== g.color) : []; }
+  function renderKM() {
+    const el = $('#km'); if (!el || !r) return;
+    const mine = mineList(), theirs = theirList();
+    const L = kmTab === 'me' ? mine : theirs;
+    const solved = ls.get('kmSolved', {});
+    el.innerHTML = `
+      <div class="spread"><h3 style="margin:0">اللحظات الحاسمة</h3>${mine.length ? `<button type="button" class="sm" id="kmAll">جرّب لحظاتي (${mine.length})</button>` : ''}</div>
+      <div class="chips" style="margin:10px 0 6px">
+        <button type="button" class="chip" data-t="me" aria-pressed="${kmTab === 'me'}">أخطائي <span class="cnt">${mine.length}</span></button>
+        <button type="button" class="chip" data-t="op" aria-pressed="${kmTab === 'op'}">أخطاء الخصم <span class="cnt">${theirs.length}</span></button>
+      </div>
+      ${kmTab === 'op' && theirs.length ? `<p class="small mute" style="margin:0 0 6px">هذي الفرص اللي عطاك إياها الخصم. شوف إذا استغليتها ولا لا.</p>` : ''}
+      <div class="kmlist">${L.map(m => {
+        const W = kmTab === 'me' ? whyOf(m) : null, nx = r.moves[m.ply + 1];
+        const P = kmTab === 'op' ? punish(m, ev(m.ply + 1)) : null;
+        const used = P && nx ? (nx.uci === P.uci || ['best', 'excellent', 'great', 'brilliant'].includes(nx.cls) ? '<span class="ktag ok">استغليتها</span>' : `<span class="ktag no">فاتتك · لعبت <bdi dir="ltr">${esc(nx.san)}</bdi></span>`) : '';
+        const ok = kmTab === 'me' && solved[g.id + ':' + m.ply] ? '<span class="ktag ok">حلّيتها</span>' : '';
+        return `<button type="button" class="kmi" data-ply="${m.ply}">${classIcon(m.cls)}<span class="kmt"><span><b>${moveNo(m)} ${nota(m.san)}</b> <span class="mute small">${CLASSES[m.cls].ar}</span> ${used}${ok}</span><span class="small">${nota(P ? P.text : (W.why[0] || W.best || explain(m)))}</span></span></button>`;
+      }).join('') || `<p class="mute small">${kmTab === 'me' ? 'ما في أخطاء كبيرة في هالمباراة. شغل نظيف.' : 'الخصم ما غلط غلطة كبيرة.'}</p>`}</div>`;
+    el.onclick = e => {
+      const t = e.target.closest('[data-t]'); if (t) { kmTab = t.dataset.t; renderKM(); return; }
+      if (e.target.closest('#kmAll')) { startTry(mine, 0); return; }
+      const b = e.target.closest('.kmi'); if (!b) return;
+      if (tr) endTry(true);
+      explore = null; board._shown = false; set(+b.dataset.ply + 1, false);
+    };
+  }
+
+  const myCg = g.color === 'w' ? 'white' : 'black';
+  const PIECE = { p: 'البيدق', n: 'الحصان', b: 'الفيل', r: 'القلعة', q: 'الوزير', k: 'الملك' };
+  function startTry(list, i) {
+    if (!list.length) return;
+    explore = null; tr = { list, i, tries: 0, solved: 0, busy: false, shown: false };
+    showTry();
+  }
+  function showTry() {
+    const m = tr.list[tr.i];
+    tr.tries = 0; tr.shown = false; tr.busy = false;
+    p = m.ply; board._shown = false;
+    if (board.orientation !== (g.color === 'w' ? 'white' : 'black')) board.flip();
+    const lm = (() => { if (!p) return undefined; const c = new Chess(fens[p - 1]); const mm = c.move(g.sans[p - 1]); return [mm.from, mm.to]; })();
+    board.show(fens[p], { lastMove: lm, onlyColor: myCg });
+    board.setEvalBar(null, true);
+    players(p);
+    $$('#mv button').forEach(b => b.toggleAttribute('aria-current', +b.dataset.p === p));
+    $('#eg')?._cur?.();
+    $('#lines').innerHTML = '';
+    tryCoach(`<b>جرّب · ${tr.i + 1} من ${tr.list.length}</b><span>في المباراة لعبت <bdi dir="ltr">${esc(m.san)}</bdi> وكانت ${CLASSES[m.cls].ar}. دوّر على نقلة أحسن ${g.color === 'w' ? 'للأبيض' : 'للأسود'}.</span>`);
+  }
+  const retry = m => setTimeout(() => { if (tr && tr.list[tr.i] === m && !tr.shown) board.show(fens[p], { onlyColor: myCg }); }, 1400);
+  function tryCoach(html, cls) {
+    const last = tr.i >= tr.list.length - 1;
+    $('#coach').innerHTML = `${cls ? classIcon(cls) : ''}<div>${html}<div class="btnrow" style="margin-top:10px">
+      <button type="button" class="ghost sm" data-a="hint">تلميح</button>
+      <button type="button" class="ghost sm" data-a="sol">الحل</button>
+      <button type="button" class="sm" data-a="next">${last ? 'خلصت' : 'اللحظة التالية'}</button>
+      <button type="button" class="ghost sm" data-a="exit">خروج</button></div></div>`;
+    $('#coach').onclick = e => {
+      const a = e.target.closest('[data-a]')?.dataset.a; if (!a || !tr) return;
+      const m = tr.list[tr.i];
+      if (a === 'hint') {
+        if (tr.shown) return;
+        const pc = new Chess(m.fenBefore).get(m.bestUci.slice(0, 2));
+        board.show(fens[p], { onlyColor: myCg, arrows: [{ orig: m.bestUci.slice(0, 2), brush: 'yellow' }] });
+        tr.tries++; toast(`حرّك ${PIECE[pc?.type] || 'القطعة'} اللي على ${m.bestUci.slice(0, 2)}`);
+      }
+      if (a === 'sol') reveal();
+      if (a === 'next') { if (last) finishTry(); else { tr.i++; showTry(); } }
+      if (a === 'exit') endTry();
+    };
+  }
+  async function tryMove(mv, chess) {
+    const m = tr.list[tr.i]; if (tr.busy || tr.shown) return;
+    const uci = mv.from + mv.to + (mv.promotion || '');
+    const fen = chess.fen();
+    board.show(fen, { lastMove: [mv.from, mv.to], interactive: false });
+    if (uci === m.uci) {
+      tr.tries++; play('wrong');
+      tryCoach(`<b style="color:${CLASSES[m.cls].color}">هذي نفس نقلة المباراة</b><span class="why">${nota(whyOf(m).why[0] || 'هذي النقلة ضيّعت عليك.')}</span><span class="mute">جرّب نقلة ثانية.</span>`, m.cls);
+      return retry(m);
+    }
+    let good = uci === m.bestUci, loss = 0, lineAfter = null;
+    if (!good) {
+      tr.busy = true;
+      tryCoach(`<b>أشيك على نقلتك…</b><span class="mute">لحظة.</span>`);
+      const eng = getLive(); eng.stop();
+      const res = await eng.analyze(fen, { depth: 14, maxTime: 2500 });
+      if (!tr || tr.list[tr.i] !== m) return;
+      tr.busy = false;
+      lineAfter = res.lines[0];
+      loss = Math.max(0, moverPct(ev(m.ply)?.lines?.[0], g.color) - moverPct(lineAfter, g.color));
+      good = loss <= 4;
+    }
+    if (good) {
+      tr.shown = true; if (tr.tries === 0) tr.solved++;
+      const k = ls.get('kmSolved', {}); k[g.id + ':' + m.ply] = 1; ls.set('kmSolved', k);
+      play('correct');
+      const top = uci === m.bestUci;
+      board.setIcon({ sq: mv.to, cls: top ? 'best' : 'excellent' });
+      const bestSan = pvToSan(m.fenBefore, [m.bestUci], 1)[0];
+      const line = pvToSan(m.fenBefore, ev(m.ply)?.lines?.[0]?.pv || [m.bestUci], 6).join(' ');
+      tryCoach(`<b style="color:${CLASSES.best.color}">${top ? 'صح! هذي أفضل نقلة' : 'نقلة زينة!'}</b>${top ? '' : `<span>المحرك يفضّل <bdi dir="ltr">${esc(bestSan)}</bdi> شوي.</span>`}<span class="why best">الخط: <bdi dir="ltr">${esc(line)}</bdi></span>`, top ? 'best' : 'excellent');
+      renderKM();
+    } else {
+      tr.tries++; play('wrong');
+      const W = explainMistake({ ...m, uci, san: mv.san }, ev(m.ply), { lines: [lineAfter] });
+      tryCoach(`<b style="color:${CLASSES.mistake.color}">مو هذي (−${Math.round(loss)}%)</b>${W.why[0] ? `<span class="why">${nota(W.why[0])}</span>` : ''}<span class="mute">${tr.tries >= 2 ? 'إذا علقت اضغط «تلميح» أو «الحل».' : 'جرّب مرة ثانية.'}</span>`, 'mistake');
+      retry(m);
+    }
+  }
+  function reveal() {
+    const m = tr.list[tr.i]; tr.shown = true;
+    const c = new Chess(fens[p]); const mm = c.move({ from: m.bestUci.slice(0, 2), to: m.bestUci.slice(2, 4), promotion: m.bestUci[4] });
+    board.show(c.fen(), { lastMove: [mm.from, mm.to], interactive: false });
+    moveSound(mm, c);
+    const W = whyOf(m);
+    tryCoach(`<b>الحل: <bdi dir="ltr">${esc(mm.san)}</bdi></b>${W.best ? `<span class="why best">${nota(W.best)}</span>` : ''}${W.why[0] ? `<span class="why">وليه نقلتك غلط: ${nota(W.why[0])}</span>` : ''}`, 'best');
+  }
+  function finishTry() {
+    const n2 = tr.list.length, s2 = tr.solved;
+    tr = null; renderKM();
+    board._shown = false; set(p, false);
+    $('#coach').innerHTML = `<div><b>خلصت اللحظات (${n2})</b><span>حلّيت ${s2} من أول محاولة. ${s2 === n2 ? 'ممتاز!' : 'اللي ما ضبطت معك بتطلع لك في «تكتيك».'}</span></div>`;
+  }
+  function endTry(silent) {
+    tr = null; renderKM();
+    if (!silent) { board._shown = false; set(p, false); }
+  }
+
   function nav(k) {
-    if (k === 'flip') { board.flip(); set(p, false); return; }
+    if (k === 'flip') { board.flip(); if (tr) showTry(); else set(p, false); return; }
+    if (tr) endTry(true);
     if (explore) { explore = null; }
     if (k === 'first' || k === 'last') board._shown = false;
     set(k === 'first' ? 0 : k === 'prev' ? p - 1 : k === 'next' ? p + 1 : n, k === 'next');
@@ -570,8 +715,8 @@ function planMetric(k, since) {
   const rapid = gs.filter(g => g.tclass === 'rapid');
   switch (k) {
     case 'rapid': { const r = [...S.games].filter(g => g.tclass === 'rapid' && g.myElo).sort((a, b) => b.end - a.end)[0]; return r && r.end >= since ? r.myElo : null; }
-    case 'acc': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r && r.sum[g.color].acc != null); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].acc, 0) / an.length, n: an.length } : null; }
-    case 'openAcc': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r && r.sum[g.color].phases.open); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].phases.open.acc, 0) / an.length, n: an.length } : null; }
+    case 'acc': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([g, r]) => r && r.sum[g.color].acc != null); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].acc, 0) / an.length, n: an.length } : null; }
+    case 'openAcc': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([g, r]) => r && r.sum[g.color].phases.open); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].phases.open.acc, 0) / an.length, n: an.length } : null; }
     case 'score': return gs.length ? { v: ((gs.filter(g => g.res === 'win').length + gs.filter(g => g.res === 'draw').length / 2) / gs.length) * 100, n: gs.length } : null;
     case 'bpg': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].counts.blunder, 0) / an.length, n: an.length } : null; }
     case 'rapidTimeout': { const L = rapid.filter(g => g.res === 'loss'); return L.length ? { v: (L.filter(g => g.term === 'timeout').length / L.length) * 100, n: L.length } : null; }
