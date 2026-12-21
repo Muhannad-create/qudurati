@@ -13,12 +13,26 @@ export class Engine {
     this.t.post('isready');
     this.chain = Promise.resolve();
   }
-  static browser(url = 'engine/stockfish-19-lite-single.js') {
-    const w = new Worker(url);
-    let cb;
-    w.onmessage = e => cb && cb(String(e.data));
-    const eng = new Engine({ post: c => w.postMessage(c), onLine: f => (cb = f) });
-    eng.worker = w;
+  // في المتصفح: نسخة WASM السريعة، ولو انمنعت نرجع لنسخة asm.js (أبطأ بس تشتغل في كل مكان)
+  static browser(url = 'engine/stockfish-19-lite-single.js', fallback = 'engine/stockfish-19-asm.js') {
+    let cb, w, ok = false;
+    const sent = [];
+    const start = u => {
+      w = new Worker(u);
+      w.onmessage = e => { const l = String(e.data); if (l === 'uciok') ok = true; cb && cb(l); };
+      w.onerror = () => swap();
+    };
+    const swap = () => {
+      if (ok || !fallback) return;
+      const f = fallback; fallback = null;
+      try { w.terminate(); } catch {}
+      start(f); sent.forEach(c => w.postMessage(c));
+      eng.slow = true;
+    };
+    start(url);
+    setTimeout(swap, 8000);
+    const eng = new Engine({ post: c => { if (!ok) sent.push(c); w.postMessage(c); }, onLine: f => (cb = f) });
+    eng.terminate = () => w.terminate();
     return eng;
   }
   _line(line) {
@@ -52,7 +66,7 @@ export class Engine {
         this.job = { turn, lines: [], resolve, onInfo: opts.onInfo };
         this.t.post(`setoption name MultiPV value ${opts.multipv || 1}`);
         this.t.post(`position fen ${fen}`);
-        this.t.post(opts.infinite ? 'go infinite' : opts.movetime ? `go movetime ${opts.movetime}` : `go depth ${opts.depth || 14}`);
+        this.t.post(opts.infinite ? 'go infinite' : opts.movetime ? `go movetime ${opts.movetime}` : `go depth ${opts.depth || 14}${opts.maxTime ? ` movetime ${opts.maxTime}` : ''}`);
       });
     };
     this.chain = this.chain.then(run, run);
@@ -72,7 +86,7 @@ export async function analyzeGame(engine, sans, { depth = 14, startFen, onProgre
   const evals = [];
   for (let i = 0; i < fens.length; i++) {
     if (shouldStop?.()) return null;
-    const r = await engine.analyze(fens[i], { depth, multipv: 2 });
+    const r = await engine.analyze(fens[i], { depth, multipv: 2, maxTime: 4000 });
     evals.push({ lines: r.lines.slice(0, 2).map(l => ({ cp: l.cp, mate: l.mate, mateWinner: l.mateWinner, pv: l.pv.slice(0, 10) })) });
     onProgress?.(i + 1, fens.length);
   }

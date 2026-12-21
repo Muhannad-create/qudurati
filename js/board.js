@@ -65,6 +65,10 @@ export class Board {
       drawable: { enabled: true, visible: true },
     });
     this.setEvalBar(null);
+    // لما يتغير حجم اللوحة لازم نعيد رسم القطع في أماكنها
+    let lastW = 0;
+    this.ro = new ResizeObserver(() => { const w = this.el.clientWidth; if (w && w !== lastW) { lastW = w; this.cg.redrawAll(); } });
+    this.ro.observe(this.el);
   }
   updatePrefs(p) {
     this.prefs = p;
@@ -76,10 +80,13 @@ export class Board {
   show(fen, opts = {}) {
     this.chess = new Chess(fen);
     const turn = this.chess.turn() === 'w' ? 'white' : 'black';
+    const instant = opts.instant || !this._shown; this._shown = true;
+    if (instant) this.cg.set({ animation: { enabled: false } });
     this.cg.set({
       fen, turnColor: turn, lastMove: opts.lastMove, check: this.chess.inCheck() ? turn : false,
       movable: { color: opts.interactive === false ? undefined : (opts.onlyColor || turn), dests: opts.interactive === false ? new Map() : dests(this.chess) },
     });
+    if (instant) this.cg.set({ animation: { enabled: this.prefs.anim > 0, duration: this.prefs.anim } });
     this.setIcon(opts.icon);
     this.cg.setAutoShapes(opts.arrows || []);
   }

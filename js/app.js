@@ -264,7 +264,7 @@ function games(v) {
     <div class="filters">${chips('res', [['all', 'كل النتائج'], ['win', 'فوز'], ['loss', 'خسارة'], ['draw', 'تعادل']])} ${chips('color', [['all', 'اللونين'], ['w', 'بالأبيض'], ['b', 'بالأسود']])}</div>
     <div class="card" style="padding:8px">
     <table class="stack"><thead><tr><th></th><th>الخصم</th><th>الافتتاحية</th><th>النوع</th><th class="num">النقلات</th><th class="num">دقتي</th><th>التاريخ</th><th></th></tr></thead>
-    <tbody>${list.slice(0, LIMIT).map(g => `<tr class="click" data-id="${esc(g.id)}"><td>${resBadge(g.res)}</td><td><b>${esc(g.opp)}</b> <span class="mute small">${fmt(g.oppElo)}</span> <span class="small mute">${g.color === 'w' ? '○' : '●'}</span></td><td class="small">${esc(g.opening)}</td><td class="small">${TCLASS[g.tclass]} <span class="mute">${esc(g.tc)}</span></td><td class="num">${Math.ceil(g.sans.length / 2)}</td><td class="num">${myAcc(g) != null ? fmt1(myAcc(g)) + '%' : '—'}</td><td class="small mute">${fmtDate(g.end)}</td><td>${S.analyses[g.id] ? '' : '<span class="tag">غير محلّلة</span>'}</td></tr>`).join('')}</tbody></table>
+    <tbody>${list.slice(0, LIMIT).map(g => `<tr class="click" data-id="${esc(g.id)}"><td>${resBadge(g.res)}</td><td><b>${esc(g.opp)}</b> <span class="mute small">${fmt(g.oppElo)}</span> <span class="small mute" title="${g.color === 'w' ? 'لعبت بالأبيض' : 'لعبت بالأسود'}">${g.color === 'w' ? '(أنت أبيض)' : '(أنت أسود)'}</span></td><td class="small">${esc(g.opening)}</td><td class="small">${TCLASS[g.tclass]} <span class="mute">${esc(g.tc)}</span></td><td class="num">${Math.ceil(g.sans.length / 2)}</td><td class="num">${myAcc(g) != null ? fmt1(myAcc(g)) + '%' : '—'}</td><td class="small mute">${fmtDate(g.end)}</td><td>${S.analyses[g.id] ? '' : '<span class="tag">غير محلّلة</span>'}</td></tr>`).join('')}</tbody></table>
     ${list.length > LIMIT ? `<p class="mute small" style="padding:8px">يعرض أحدث ${LIMIT}. استخدم الفلاتر للباقي.</p>` : ''}
     </div>`;
   $$('.chip', v).forEach(c => (c.onclick = () => { f[c.dataset.k] = c.dataset.v; ls.set('gfilter', f); route(); }));
@@ -334,7 +334,7 @@ function reviewView(v) {
       const m = r?.moves[i];
       return `${i % 2 === 0 ? `<span class="n">${i / 2 + 1}.</span>` : ''}<button type="button" data-p="${i + 1}">${m && S.prefs.icons ? classIcon(m.cls) : ''}${esc(s)}</button>`;
     }).join('');
-    $('#mv').onclick = e => { const b = e.target.closest('button[data-p]'); if (b) { explore = null; set(+b.dataset.p, false); } };
+    $('#mv').onclick = e => { const b = e.target.closest('button[data-p]'); if (b) { explore = null; if (Math.abs(+b.dataset.p - p) > 1) board._shown = false; set(+b.dataset.p, false); } };
     set(p, false);
   }
 
@@ -412,6 +412,7 @@ function reviewView(v) {
   function nav(k) {
     if (k === 'flip') { board.flip(); set(p, false); return; }
     if (explore) { explore = null; }
+    if (k === 'first' || k === 'last') board._shown = false;
     set(k === 'first' ? 0 : k === 'prev' ? p - 1 : k === 'next' ? p + 1 : n, k === 'next');
   }
   const key = e => {
@@ -561,7 +562,7 @@ function puzzles(v) {
   const board = new Board($('#pb'), S.prefs, { onUserMove: tryMove });
   let P, tries = 0;
   function load() {
-    P = list[idx]; tries = 0;
+    P = list[idx]; tries = 0; board._shown = false;
     board.flip(P.color === 'w' ? 'white' : 'black');
     board.show(P.fen, { onlyColor: P.color === 'w' ? 'white' : 'black' });
     board.setEvalBar(null, true);
@@ -743,12 +744,13 @@ function account(v) {
   $('#refresh').onclick = () => S.user && connect(S.user);
 
   async function importText(text) {
-    let u = $('#uname').value.trim() || (S.demo ? '' : S.user);
-    if (!u) { u = guessUser(text); $('#uname').value = u; }
+    let u = $('#uname').value.trim() || guessUser(text);
     if (!u) { stat('اكتب اسم المستخدم أول.', 'loss'); return; }
-    setUser(u);
-    const list = importPgnText(text, u);
+    let list = importPgnText(text, u);
+    if (!list.length) { const gu = guessUser(text); if (gu && gu.toLowerCase() !== u.toLowerCase()) { u = gu; list = importPgnText(text, u); } }
     if (!list.length) { stat(`ما لقيت مباريات لـ ${u} في الملف.`, 'loss'); return; }
+    $('#uname').value = u;
+    setUser(u);
     mergeGames(list); await saveGames();
     stat(`تمت إضافة ${list.length} مباراة. المجموع ${S.games.length}.`, 'win'); toast(`أضفت ${list.length} مباراة`);
   }
