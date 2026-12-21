@@ -7,6 +7,7 @@ import { Engine, analyzeGame } from './engine.js';
 import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct, moverPct, fenKey, toLite, fromLite } from './review.js';
 import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, monthPgnUrl } from './data.js';
 import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
+import { openingLessons, repertoire } from './openings.js';
 
 const DEFAULT_PREFS = { theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
 const S = {
@@ -35,13 +36,23 @@ function lite(id) {
   if (!a.lite) { const r = review(id); if (!r) return null; a.lite = toLite(r); }
   return (liteCache[id] = fromLite(a.lite));
 }
-function insights() {
-  if (S.insights) return S.insights;
+// نوع الوقت اللي نقرأ منه القوة والضعف (الرابيد افتراضياً: أخطاء البوليت سببها الوقت مو المستوى)
+const curTc = () => { const t = ls.get('tcf', null); if (t && (t === 'all' || S.games.some(g => g.tclass === t))) return t; return S.games.some(g => g.tclass === 'rapid') ? 'rapid' : 'all'; };
+function insights(tc = curTc()) {
+  S.insights ||= {};
+  if (S.insights[tc]) return S.insights[tc];
+  const gs = tc === 'all' ? S.games : S.games.filter(g => g.tclass === tc);
   const rv = {};
-  for (const g of S.games) { const r = lite(g.id); if (r) rv[g.id] = r; }
-  return (S.insights = computeInsights(S.games, rv));
+  for (const g of gs) { const r = lite(g.id); if (r) rv[g.id] = r; }
+  return (S.insights[tc] = computeInsights(gs, rv));
 }
 const dirty = () => { S.insights = null; };
+const tcLabel = tc => (tc === 'all' ? 'كل الأنواع' : TCLASS[tc]);
+function tcChips(onPick) {
+  const cur = curTc(), opts = ['rapid', 'blitz', 'bullet', 'all'].filter(t => t === 'all' || S.games.some(g => g.tclass === t));
+  return `<div class="filters" id="tcf">${opts.map(t => `<button type="button" class="chip" data-t="${t}" aria-pressed="${t === cur}">${tcLabel(t)}</button>`).join('')}</div>`;
+}
+function bindTcChips(v) { $$('#tcf .chip', v).forEach(c => (c.onclick = () => { ls.set('tcf', c.dataset.t); route(); })); }
 
 async function loadBundled(base, user) {
   try {
@@ -198,15 +209,15 @@ function ratingChart(el, byClass) {
 // ———————————————————— لوحتي ————————————————————
 function home(v) {
   if (needData(v)) return;
-  const I = insights();
-  const tcs = Object.entries(I.byClass).filter(([k]) => k !== 'daily').sort((a, b) => b[1].n - a[1].n);
+  const IA = insights('all'), I = insights(), TC = curTc();
+  const tcs = Object.entries(IA.byClass).filter(([k]) => k !== 'daily').sort((a, b) => b[1].n - a[1].n);
   const main = tcs[0];
   const last = S.games[0];
   const unanalyzed = S.games.filter(g => !S.analyses[g.id]).length;
   v.innerHTML = `
   <section class="hero">
     <div>
-      <p class="mute">أهلاً ${esc(S.demo ? 'demo_player' : S.user)}</p>
+      <p class="mute">أهلاً ${esc(S.demo ? 'demo_player' : S.user)} · القراءة من مباريات ${tcLabel(TC)}</p>
       <h1>${I.sw.W[0] ? `أكثر شي يضيّع عليك نقاط: ${esc(I.sw.W[0].t.replace(/^[^:]*: /, ''))}` : 'مستواك ماشي بثبات'}</h1>
       <p class="mute">${esc(I.sw.W[0]?.d || '')}</p>
       <div class="grid g3" style="margin-top:20px">
@@ -221,8 +232,8 @@ function home(v) {
   </section>
 
   <section class="sec grid g2">
-    <div class="card"><h2>نقاط قوتك</h2><ul class="sw">${I.sw.S.slice(0, 4).map(s => `<li><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>حلّل مباريات أكثر عشان تبان.</span></li>'}</ul></div>
-    <div class="card"><h2>نقاط ضعفك</h2><ul class="sw weak">${I.sw.W.slice(0, 4).map(s => `<li><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>ما بان شي واضح للحين.</span></li>'}</ul></div>
+    <div class="card"><h2>نقاط قوتك <span class="small mute">(${tcLabel(TC)})</span></h2><ul class="sw">${I.sw.S.slice(0, 4).map(s => `<li><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>حلّل مباريات أكثر عشان تبان.</span></li>'}</ul></div>
+    <div class="card"><h2>نقاط ضعفك <span class="small mute">(${tcLabel(TC)})</span></h2><ul class="sw weak">${I.sw.W.slice(0, 4).map(s => `<li><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>ما بان شي واضح للحين.</span></li>'}</ul></div>
   </section>
 
   <section class="sec card">
@@ -257,7 +268,7 @@ function home(v) {
   const lm = r?.moves.at(-1);
   b.show(c.fen(), { interactive: false, lastMove: lm ? [lm.from, lm.to] : undefined, icon: lm ? { sq: lm.to, cls: lm.cls } : null });
   b.setEvalBar(null, true);
-  ratingChart($('#rchart'), I.byClass);
+  ratingChart($('#rchart'), IA.byClass);
   $$('tr[data-id]', v).forEach(tr => (tr.onclick = () => openGame(tr.dataset.id)));
   $('#an10').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).slice(0, 10).map(g => g.id));
   $('#anAll').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).map(g => g.id));
@@ -455,7 +466,8 @@ function insightsView(v) {
   const totalMine = E ? CLASS_ORDER.reduce((s, k) => s + (E.counts[k] || 0), 0) : 0;
   v.innerHTML = `
   <h1>نقاط القوة والضعف</h1>
-  <p class="mute">من ${I.total.n} مباراة${E ? `، منها ${E.n} محلّلة بالمحرك` : ''}. نتيجتك العامة ${fmt(I.total.s)}% (فوز ${I.total.w} · تعادل ${I.total.d} · خسارة ${I.total.l}).</p>
+  ${tcChips()}
+  <p class="mute">من ${I.total.n} مباراة ${tcLabel(curTc())}${E ? `، منها ${E.n} محلّلة بالمحرك` : ''}. نتيجتك العامة ${fmt(I.total.s)}% (فوز ${I.total.w} · تعادل ${I.total.d} · خسارة ${I.total.l}).</p>
   ${!E ? `<div class="card" style="border-color:#f0c02f"><b>حلّل مبارياتك بالمحرك</b> <span class="mute">عشان تطلع الدقة في كل مرحلة، والأخطاء الفادحة، والفرص الضائعة.</span> <a href="#home">من لوحتي</a></div>` : ''}
   <section class="sec grid g2">
     <div class="card"><h2>نقاط قوتك</h2><ul class="sw">${I.sw.S.map(s => `<li><span class="tag">${AREA[s.area]}</span><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>تحتاج بيانات أكثر.</span></li>'}</ul></div>
@@ -498,6 +510,7 @@ function insightsView(v) {
       ${I.tilt?.after.n ? `<p class="small mute" style="margin-top:12px">بعد خسارة مباشرة: ${fmt(I.tilt.after.s)}% (${I.tilt.after.n} مباراة)</p>` : ''}</div>
   </section>
   <p class="small mute sec">النسبة = (فوز + نص التعادل) ÷ عدد المباريات. الدقة محسوبة بطريقتنا من تقييم Stockfish، فممكن تختلف شوي عن رقم chess.com.</p>`;
+  bindTcChips(v);
 }
 
 // ———————————————————— خطة التطوير ————————————————————
@@ -510,25 +523,44 @@ function plan(v) {
 
 // قياس الأهداف على المباريات من بداية الخطة
 function planMetric(k, since) {
-  const gs = S.games.filter(g => g.end >= since);
+  const gs = S.games.filter(g => g.end >= since && g.tclass === 'rapid'); // الخطة للرابيد بس
   const rapid = gs.filter(g => g.tclass === 'rapid');
   switch (k) {
     case 'rapid': { const r = [...S.games].filter(g => g.tclass === 'rapid' && g.myElo).sort((a, b) => b.end - a.end)[0]; return r && r.end >= since ? r.myElo : null; }
+    case 'acc': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r && r.sum[g.color].acc != null); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].acc, 0) / an.length, n: an.length } : null; }
+    case 'openAcc': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r && r.sum[g.color].phases.open); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].phases.open.acc, 0) / an.length, n: an.length } : null; }
+    case 'score': return gs.length ? { v: ((gs.filter(g => g.res === 'win').length + gs.filter(g => g.res === 'draw').length / 2) / gs.length) * 100, n: gs.length } : null;
     case 'bpg': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r); return an.length ? { v: an.reduce((s, [g, r]) => s + r.sum[g.color].counts.blunder, 0) / an.length, n: an.length } : null; }
     case 'rapidTimeout': { const L = rapid.filter(g => g.res === 'loss'); return L.length ? { v: (L.filter(g => g.term === 'timeout').length / L.length) * 100, n: L.length } : null; }
-    case 'bullet': return gs.filter(g => g.tclass === 'bullet').length;
-    case 'nf3': return gs.filter(g => g.color === 'w' && g.sans[0] === 'Nf3').length;
+    case 'openBl': case 'miss': { const an = gs.map(g => [g, S.analyses[g.id] ? lite(g.id) : null]).filter(([, r]) => r);
+      const f = k === 'miss' ? m => m.cls === 'miss' : m => m.ply < 20 && (m.cls === 'blunder' || m.cls === 'miss');
+      return an.length ? { v: an.reduce((s, [g, r]) => s + r.moves.filter(m => m.color === g.color && f(m)).length, 0) / an.length, n: an.length } : null; }
+    case 'black': { const x = gs.filter(g => g.color === 'b'); return x.length ? { v: ((x.filter(g => g.res === 'win').length + x.filter(g => g.res === 'draw').length / 2) / x.length) * 100, n: x.length } : null; }
     case 'blackE5': { const x = gs.filter(g => g.color === 'b' && g.sans[0] === 'e4' && g.sans[1] === 'e5'); return x.length ? { v: ((x.filter(g => g.res === 'win').length + x.filter(g => g.res === 'draw').length / 2) / x.length) * 100, n: x.length } : null; }
   }
   return null;
 }
 
 // نص عربي فيه نقلات شطرنج: نعزل النقلات عشان ما تنقلب مع اتجاه الكتابة
-const NOTA = /((?:\.{3})?[A-Za-z0-9][A-Za-z0-9.+#=\-]*(?:\s+(?:\.{3})?[A-Za-z0-9][A-Za-z0-9.+#=\-]*)*)/;
+const NOTA = /((?:\.{3})?[A-Za-z0-9][A-Za-z0-9.+#=\-'’]*(?:\s+(?:\.{3})?[A-Za-z0-9][A-Za-z0-9.+#=\-'’]*)*)/;
 const nota = t => String(t ?? '').split(NOTA).map((x, i) => (i % 2 ? `<bdi dir="ltr">${esc(x)}</bdi>` : esc(x))).join('');
+
+function lessonCard(l, i) {
+  const pctS = l.top.n ? Math.round((l.top.score / l.top.n) * 100) : 0;
+  return `<div class="card" style="padding:14px"><div class="boardwrap" id="lb${i}"></div>
+    <p style="margin:10px 0 4px;font-weight:700"><bdi dir="ltr">${esc(l.lineText || 'Start')}</bdi></p>
+    <p class="small" style="margin:0 0 4px">دورك بـ${l.color === 'w' ? 'الأبيض' : 'الأسود'} · وصلت هالموقف <b>${l.n}</b> مرات</p>
+    <p class="small" style="margin:0"><span class="loss">لعبت <bdi dir="ltr">${esc(l.top.san)}</bdi> ${l.top.n} مرات</span> (نتيجتك ${pctS}%) · <span class="win">الأفضل <bdi dir="ltr">${esc(l.bestSan)}</bdi></span>${l.bestPlayed ? ` <span class="mute">(لعبتها ${l.bestPlayed.n})</span>` : ''}</p>
+    <button type="button" class="ghost sm" data-train="${i}" style="margin-top:10px">تدرّب عليها</button></div>`;
+}
 
 function myPlan(v) {
   const P = S.myPlan;
+  const rapidGames = S.games.filter(g => g.tclass === 'rapid');
+  const getAn = id => { const a = S.analyses[id]; if (!a) return null; if (!a.lite) lite(id); return a; };
+  const lessons = openingLessons(rapidGames, getAn).filter(l => l.top.n >= 2);
+  const lessonsSrc = rapidGames.filter(g => S.analyses[g.id]).length;
+  const rep = repertoire(rapidGames);
   const [y, m, d] = P.start.split('-').map(Number);
   const since = P.startAt ? Date.parse(P.startAt) : new Date(y, m - 1, d).getTime();
   const week = Math.max(1, Math.min(P.weeks, Math.floor((Date.now() - since) / 6048e5) + 1));
@@ -540,7 +572,7 @@ function myPlan(v) {
     if (x == null) return t.byClaude ? '<span class="mute small">أحسبه عند التحديث</span>' : '<span class="mute">—</span>';
     const val = typeof x === 'object' ? x.v : x;
     const ok = t.better === 'up' ? val >= t.target : val <= t.target;
-    return `<b class="${ok ? 'win' : ''}">${t.k === 'bpg' ? fmt1(val) : fmt(val)}${t.unit || ''}</b>${typeof x === 'object' && x.n ? ` <span class="mute small">(${x.n})</span>` : ''}`;
+    return `<b class="${ok ? 'win' : ''}">${t.dec ? fmt1(val) : fmt(val)}${t.unit || ''}</b>${typeof x === 'object' && x.n ? ` <span class="mute small">(${x.n})</span>` : ''}`;
   };
   v.innerHTML = `
   <h1>خطة التطوير</h1>
@@ -562,6 +594,17 @@ function myPlan(v) {
 
   <section class="sec"><h2>الأسابيع</h2><div class="week">${P.plan.map(w => `<div class="day" style="${w.w === week && started ? 'border:2px solid #81b64c' : ''}"><h3>الأسبوع ${w.w}${w.w === week && started ? '<span class="tag" style="background:#81b64c;color:#fff;border-color:#81b64c">الحين</span>' : ''}</h3><p class="small mute" style="margin:0 0 6px">${nota(w.focus)}</p>${w.tasks.map((t, j) => `<label><input type="checkbox" data-k="${w.w}-${j}" ${done[`${w.w}-${j}`] ? 'checked' : ''}><span>${nota(t)}</span></label>`).join('')}</div>`).join('')}</div></section>
 
+  <section class="sec"><div class="spread"><h2>النقلات اللي لازم تعرفها</h2><span class="small mute">من ${lessonsSrc} مباراة رابيد محللة</span></div>
+    <p class="mute">مواقف وصلتها أكثر من مرة في أول ١٢ نقلة، ولعبت فيها نقلة أضعف من الأفضل. السهم الأحمر نقلتك المعتادة، والأخضر أفضل نقلة.</p>
+    <div class="grid lessons" id="lessons">${lessons.slice(0, 9).map((l, i) => lessonCard(l, i)).join('') || '<p class="mute">ما في مواقف كافية للحين.</p>'}</div>
+    ${lessons.length > 9 ? `<button type="button" class="ghost" id="moreLessons" style="margin-top:12px">عرض ${Math.min(9, lessons.length - 9)} مواقف ثانية</button>` : ''}
+  </section>
+
+  <section class="sec grid g2">
+    <div class="card"><h2>ريبيرتوارك بالأبيض (رابيد)</h2>${rep.w.length ? bars(rep.w.filter(x => x.n >= 3).slice(0, 5).map(x => ({ label: `<bdi dir="ltr">${esc(x.k)}</bdi> <span class="mute small">(${x.n})</span>`, value: x.s, text: fmt(x.s) + '%' }))) : ''}</div>
+    <div class="card"><h2>ردودك بالأسود (رابيد)</h2>${rep.b.length ? bars(rep.b.filter(x => x.n >= 3).slice(0, 5).map(x => ({ label: `<bdi dir="ltr">${esc(x.k)}</bdi> <span class="mute small">(${x.n})</span>`, value: x.s, text: fmt(x.s) + '%' }))) : ''}</div>
+  </section>
+
   <section class="sec card"><h2>الأهداف</h2>
     <p class="small mute">«الحين» محسوب من مبارياتك بعد ${esc(P.start)}${newGames ? ` (${newGames} مباراة)` : ''}. لما تبي تحديث، قول لـ Claude «حدّث بياناتي».</p>
     <table class="stack"><thead><tr><th>الهدف</th><th class="num">قبل الخطة</th><th class="num">المطلوب</th><th class="num">الحين</th></tr></thead>
@@ -574,6 +617,23 @@ function myPlan(v) {
   </section>
   <p class="small mute sec"><a href="#plan-auto">الخطة التلقائية</a> (تتولد من نقاط ضعفك بدون تعديل مني)</p>`;
   $$('.day input', v).forEach(c => (c.onchange = () => { done[c.dataset.k] = c.checked; ls.set(key, done); if (c.checked) play('correct'); route(); }));
+  let shown = 0;
+  const drawLessons = (from, to) => {
+    for (let i = from; i < Math.min(to, lessons.length); i++) {
+      const l = lessons[i], el = $('#lb' + i); if (!el) continue;
+      const b = new Board(el, { ...S.prefs, icons: false }); b.flip(l.color === 'w' ? 'white' : 'black');
+      b.show(l.fen, { interactive: false, arrows: [{ orig: l.top.uci.slice(0, 2), dest: l.top.uci.slice(2, 4), brush: 'red' }, { orig: l.bestUci.slice(0, 2), dest: l.bestUci.slice(2, 4), brush: 'green' }] });
+      b.setEvalBar(null, true);
+    }
+    shown = to;
+  };
+  drawLessons(0, 9);
+  $('#lessons').onclick = e => { const b = e.target.closest('[data-train]'); if (!b) return; const l = lessons[+b.dataset.train]; S.pendingAnalysis = { line: l.line, color: l.color }; go('analysis'); };
+  $('#moreLessons') && ($('#moreLessons').onclick = e => {
+    const add = lessons.slice(shown, shown + 9).map((l, j) => lessonCard(l, shown + j)).join('');
+    $('#lessons').insertAdjacentHTML('beforeend', add); drawLessons(shown, shown + 9);
+    if (shown >= lessons.length) e.target.remove(); else e.target.textContent = `عرض ${Math.min(9, lessons.length - shown)} مواقف ثانية`;
+  });
 }
 
 function autoPlan(v) {
@@ -698,7 +758,10 @@ function analysis(v) {
     </div>
   </div>`;
   let game = new Chess(), engOn = true;
+  const pend = S.pendingAnalysis; S.pendingAnalysis = null;
+  if (pend) for (const s of pend.line) game.move(s);
   const board = new Board($('#ab'), S.prefs, { onUserMove: m => { game.move(m.san); refresh(); } });
+  if (pend?.color === 'b') board.flip('black');
   function refresh() {
     const h = game.history({ verbose: true }); const last = h.at(-1);
     board.show(game.fen(), { lastMove: last ? [last.from, last.to] : undefined });
@@ -710,10 +773,10 @@ function analysis(v) {
     if (!engOn) { $('#alines').innerHTML = '<div class="mute">المحرك متوقف</div>'; board.setEvalBar(null, true); return; }
     const fen = game.fen();
     eng.analyze(fen, { depth: 20, multipv: 3, onInfo: lines => {
-      if (game.fen() !== fen) return;
+      const box = $('#alines'); if (game.fen() !== fen || !box) { if (!box) eng.stop(); return; }
       board.setEvalBar(lines[0]);
-      $('#alines').innerHTML = lines.map(l => `<div><span class="ev">${evalText(l)}</span><span>${esc(pvToSan(fen, l.pv, 7).join(' '))}</span><span class="mute">d${l.depth}</span></div>`).join('');
-    } }).then(r => { if (game.fen() === fen && r.lines[0]?.pv?.length === 0) { board.setEvalBar(r.lines[0]); $('#alines').innerHTML = `<div>${evalText(r.lines[0])}</div>`; } });
+      box.innerHTML = lines.map(l => `<div><span class="ev">${evalText(l)}</span><span>${esc(pvToSan(fen, l.pv, 7).join(' '))}</span><span class="mute">d${l.depth}</span></div>`).join('');
+    } }).then(r => { if ($('#alines') && game.fen() === fen && r.lines[0]?.pv?.length === 0) { board.setEvalBar(r.lines[0]); $('#alines').innerHTML = `<div>${evalText(r.lines[0])}</div>`; } });
   }
   $('#aundo').onclick = () => { game.undo(); refresh(); };
   $('#aflip').onclick = () => board.flip();

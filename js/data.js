@@ -118,7 +118,7 @@ export function normalize(pgn, me, extra = {}) {
     myElo: color === 'w' ? +h.WhiteElo || null : +h.BlackElo || null,
     oppElo: color === 'w' ? +h.BlackElo || null : +h.WhiteElo || null,
     opp: color === 'w' ? black : white,
-    eco, opening: opening || 'غير معروفة', sans, clocks,
+    eco, opening: opening || 'Unknown Opening', sans, clocks,
     acc: extra.accuracies ? extra.accuracies[color === 'w' ? 'white' : 'black'] : null,
   };
 }

@@ -9,6 +9,7 @@ setBook(JSON.parse(fs.readFileSync(new URL('../data/book.json', import.meta.url)
 const raw = fs.readFileSync(pgnFile, 'utf8');
 // يقبل ملف PGN أو JSON (مصفوفة نصوص PGN). limit: أحدث N مباراة، shard: "i/k" لتقسيم الشغل على أكثر من عملية
 let games = importPgnText(pgnFile.endsWith('.json') ? JSON.parse(raw).join('\n\n') : raw, user).sort((a, b) => b.end - a.end);
+if (process.env.TCLASS) games = games.filter(g => g.tclass === process.env.TCLASS); // مثلاً TCLASS=rapid
 if (+limitArg) games = games.slice(0, +limitArg);
 if (shardArg) { const [i, k] = shardArg.split('/').map(Number); games = games.filter((_, j) => j % k === i); }
 const prev = fs.existsSync(out) ? JSON.parse(fs.readFileSync(out, 'utf8')) : {};

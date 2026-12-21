@@ -203,3 +203,4 @@ cg-board square.check{background:radial-gradient(ellipse at center,#ff0000 0%,#e
 .empty p{color:var(--mute);max-width:520px;margin:0 auto 16px}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 @media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+.lessons{grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr))}
