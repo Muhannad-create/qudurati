@@ -1,0 +1,1 @@
+{ "name": "qudurati-tools", "private": true, "type": "module", "dependencies": { "stockfish": "19.0.2" } }

@@ -1,0 +1,767 @@
+// قدراتي — الملف الرئيسي: البيانات، التنقل، والصفحات
+import { Chess } from '../vendor/chess.js';
+import { $, $$, esc, fmt, fmt1, fmtDate, fmtClock, ls, idb, toast, pct } from './util.js';
+import { Board, THEMES, applyTheme, classIcon } from './board.js';
+import { play, moveSound, soundPrefs } from './sound.js';
+import { Engine, analyzeGame } from './engine.js';
+import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct, moverPct, fenKey } from './review.js';
+import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, monthPgnUrl } from './data.js';
+import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
+
+const DEFAULT_PREFS = { theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
+const S = {
+  prefs: { ...DEFAULT_PREFS, ...ls.get('prefs', {}) },
+  user: ls.get('user', ''), games: [], analyses: {}, reviews: {}, demo: false, stats: null, profile: null,
+  current: ls.get('current', null), insights: null, queue: [], running: false, stopJob: false,
+};
+const byId = id => S.games.find(g => g.id === id);
+let cleanup = []; // أشياء نوقفها لما نطلع من الصفحة
+
+// ———————————————————— البيانات ————————————————————
+const pack = evals => evals.map(x => x.lines.map(l => [l.cp ?? null, l.mate ?? null, l.mateWinner ?? null, (l.pv || []).slice(0, 6).join(' ')]));
+const unpack = ev => ev.map(lines => ({ lines: lines.map(([cp, mate, mw, pv]) => ({ cp: cp ?? undefined, mate: mate ?? undefined, mateWinner: mw ?? undefined, pv: pv ? pv.split(' ') : [] })) }));
+
+function review(id) {
+  if (S.reviews[id]) return S.reviews[id];
+  const g = byId(id), a = S.analyses[id];
+  if (!g || !a) return null;
+  return (S.reviews[id] = classifyGame(g.sans, unpack(a.evals), getBook()));
+}
+function insights() {
+  if (S.insights) return S.insights;
+  const rv = {};
+  for (const g of S.games) { const r = review(g.id); if (r) rv[g.id] = r; }
+  return (S.insights = computeInsights(S.games, rv));
+}
+const dirty = () => { S.insights = null; };
+
+async function loadBundled(base, user) {
+  try {
+    const [pgn, an] = await Promise.all([
+      fetch(`data/${base}.pgn`).then(r => (r.ok ? r.text() : '')),
+      fetch(`data/${base}-analysis.json`).then(r => (r.ok ? r.json() : {})).catch(() => ({})),
+    ]);
+    return { games: pgn ? importPgnText(pgn, user) : [], analyses: an };
+  } catch { return { games: [], analyses: {} }; }
+}
+
+function mergeGames(list) {
+  const m = new Map(S.games.map(g => [g.id, g]));
+  for (const g of list) m.set(g.id, g);
+  S.games = [...m.values()].sort((a, b) => b.end - a.end);
+  dirty();
+}
+async function saveGames() { if (!S.demo && S.user) await idb.set('games:' + S.user.toLowerCase(), S.games); }
+
+async function boot() {
+  applyTheme(S.prefs.theme); soundPrefs(S.prefs);
+  await loadBook();
+  // ملف بيانات جاهز (أجهّزه لك أنا من حسابك) إذا موجود
+  let manifest = null;
+  try { const r = await fetch('data/manifest.json'); if (r.ok) manifest = await r.json(); } catch {}
+  if (!S.user && manifest?.user) { S.user = manifest.user; ls.set('user', S.user); }
+  if (S.user) {
+    S.games = (await idb.get('games:' + S.user.toLowerCase())) || [];
+    for (const a of await idb.prefix('an:')) S.analyses[a.id] = a;
+    S.stats = await idb.get('stats:' + S.user.toLowerCase());
+    if (manifest?.user?.toLowerCase() === S.user.toLowerCase()) {
+      const b = await loadBundled(manifest.base, S.user);
+      mergeGames(b.games);
+      for (const [id, a] of Object.entries(b.analyses)) if (!S.analyses[id] || S.analyses[id].depth < a.depth) S.analyses[id] = { id, ...a };
+    }
+    S.games.sort((a, b) => b.end - a.end);
+  }
+  if (!S.games.length) {
+    S.demo = true;
+    const b = await loadBundled('demo', 'demo_player');
+    S.games = b.games.sort((a, b) => b.end - a.end);
+    for (const [id, a] of Object.entries(b.analyses)) S.analyses[id] = { id, ...a };
+  }
+  updateChrome();
+  addEventListener('hashchange', route);
+  route();
+}
+
+function updateChrome() {
+  $('#demoNote').hidden = !S.demo;
+  $('#meChip').textContent = S.demo ? 'ربط الحساب' : S.user;
+}
+
+// ———————————————————— المحرك والتحليل بالخلفية ————————————————————
+let batchEng = null, liveEng = null;
+const getBatch = () => (batchEng ||= Engine.browser());
+const getLive = () => (liveEng ||= Engine.browser());
+
+function enqueue(ids, front) {
+  ids = ids.filter(id => !S.analyses[id] && !S.queue.includes(id));
+  S.queue = front ? [...ids, ...S.queue] : [...S.queue, ...ids];
+  runQueue();
+}
+async function runQueue() {
+  if (S.running) return;
+  S.running = true; S.stopJob = false;
+  const total = S.queue.length; let done = 0;
+  const bar = $('#jobbar');
+  bar.hidden = false;
+  while (S.queue.length && !S.stopJob) {
+    const id = S.queue.shift(), g = byId(id);
+    if (!g || S.analyses[id]) continue;
+    const label = `تحليل ${done + 1} من ${done + 1 + S.queue.length}: ضد ${g.opp}`;
+    const evals = await analyzeGame(getBatch(), g.sans, {
+      depth: S.prefs.depth, shouldStop: () => S.stopJob,
+      onProgress: (i, n) => { $('#jobtxt').textContent = label; $('#jobfill').style.width = ((done + i / n) / (done + 1 + S.queue.length)) * 100 + '%'; },
+    });
+    if (!evals) break;
+    const a = { id, depth: S.prefs.depth, evals: pack(evals) };
+    S.analyses[id] = a; delete S.reviews[id]; dirty();
+    if (!S.demo) idb.set('an:' + id, a);
+    done++;
+    document.dispatchEvent(new CustomEvent('analyzed', { detail: id }));
+  }
+  S.running = false; bar.hidden = true;
+  if (done) toast(`خلص تحليل ${done} مباراة`);
+}
+$('#jobstop').onclick = () => { S.stopJob = true; S.queue = []; batchEng?.stop(); };
+
+// ———————————————————— التنقل ————————————————————
+const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, puzzles, analysis, prefs, account };
+function route() {
+  cleanup.forEach(f => { try { f(); } catch {} }); cleanup = [];
+  liveEng?.stop();
+  const name = (location.hash.slice(1) || 'home').split('-')[0];
+  const fn = VIEWS[name] || home;
+  $$('#tabs a').forEach(a => a.toggleAttribute('aria-current', a.getAttribute('href') === '#' + name));
+  const v = $('#view'); v.innerHTML = '';
+  fn(v);
+  scrollTo(0, 0);
+}
+const go = h => { if (location.hash === '#' + h) route(); else location.hash = h; };
+
+// ———————————————————— عناصر مشتركة ————————————————————
+const RES_AR = { win: 'ف', loss: 'خ', draw: 'ت' };
+const resBadge = r => `<span class="res ${r}" title="${{ win: 'فوز', loss: 'خسارة', draw: 'تعادل' }[r]}">${RES_AR[r]}</span>`;
+const wdlBar = o => o.n ? `<div class="wdl" title="فوز ${o.w} · تعادل ${o.d} · خسارة ${o.l}"><i class="w" style="width:${pct(o.w, o.n)}%"></i><i class="d" style="width:${pct(o.d, o.n)}%"></i><i class="l" style="width:${pct(o.l, o.n)}%"></i></div>` : '';
+const TC_COLOR = { rapid: '#81b64c', blitz: '#f0c02f', bullet: '#e8432f', daily: '#5b8bb4' };
+const myAcc = g => { const r = review(g.id); return r ? r.sum[g.color].acc : g.acc; };
+
+function needData(v) {
+  if (S.games.length) return false;
+  v.innerHTML = `<div class="empty card"><h2>ما في مباريات للحين</h2><p>اربط حسابك في chess.com أو ارفع ملفات PGN عشان نبدأ.</p><a class="btn" href="#account">ربط الحساب</a></div>`;
+  return true;
+}
+
+function bars(rows) { // rows: [{label, value 0..100, text, color}]
+  return `<div class="bars">${rows.map(r => `<div class="bar"><span>${r.label}</span><div class="meter"><i style="width:${Math.max(0, Math.min(100, r.value || 0))}%;${r.color ? `background:${r.color}` : ''}"></i></div><span class="v">${r.text}</span></div>`).join('')}</div>`;
+}
+
+// مخطط التقييم عبر الزمن
+function ratingChart(el, byClass) {
+  const draw = () => {
+    const W = el.clientWidth || 600, H = 240, P = { l: 44, r: 12, t: 12, b: 26 };
+    const series = Object.entries(byClass).filter(([, v]) => v.series.length > 1);
+    if (!series.length) { el.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">ما في بيانات كافية</text>`; return; }
+    const pts = series.flatMap(([, v]) => v.series);
+    const t0 = Math.min(...pts.map(p => p.t)), t1 = Math.max(...pts.map(p => p.t));
+    let v0 = Math.min(...pts.map(p => p.v)), v1 = Math.max(...pts.map(p => p.v));
+    const pad = Math.max(20, (v1 - v0) * 0.1); v0 = Math.floor((v0 - pad) / 50) * 50; v1 = Math.ceil((v1 + pad) / 50) * 50;
+    const x = t => P.l + ((t - t0) / (t1 - t0 || 1)) * (W - P.l - P.r);
+    const y = v => H - P.b - ((v - v0) / (v1 - v0 || 1)) * (H - P.t - P.b);
+    const step = Math.max(50, Math.round((v1 - v0) / 4 / 50) * 50);
+    let grid = '';
+    for (let v = v0; v <= v1; v += step) grid += `<line x1="${P.l}" x2="${W - P.r}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".12"/><text x="${P.l - 8}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+    const months = []; const d = new Date(t0); d.setDate(1); d.setMonth(d.getMonth() + 1);
+    while (d.getTime() <= t1) { months.push(d.getTime()); d.setMonth(d.getMonth() + Math.max(1, Math.ceil((t1 - t0) / 2.6e9 / 6))); }
+    grid += months.map(t => { const dd = new Date(t); return `<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${dd.getMonth() + 1}/${String(dd.getFullYear()).slice(2)}</text>`; }).join('');
+    const lines = series.map(([k, v]) => `<polyline fill="none" stroke="${TC_COLOR[k]}" stroke-width="2.5" stroke-linejoin="round" points="${v.series.map(p => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ')}"/><circle cx="${x(v.series.at(-1).t)}" cy="${y(v.series.at(-1).v)}" r="4" fill="${TC_COLOR[k]}"/>`).join('');
+    el.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    el.innerHTML = grid + lines;
+  };
+  const ro = new ResizeObserver(draw); ro.observe(el); cleanup.push(() => ro.disconnect());
+}
+
+// ———————————————————— لوحتي ————————————————————
+function home(v) {
+  if (needData(v)) return;
+  const I = insights();
+  const tcs = Object.entries(I.byClass).filter(([k]) => k !== 'daily').sort((a, b) => b[1].n - a[1].n);
+  const main = tcs[0];
+  const last = S.games[0];
+  const unanalyzed = S.games.filter(g => !S.analyses[g.id]).length;
+  v.innerHTML = `
+  <section class="hero">
+    <div>
+      <p class="mute">أهلاً ${esc(S.demo ? 'demo_player' : S.user)}</p>
+      <h1>${I.sw.W[0] ? `أكثر شي يضيّع عليك نقاط: ${esc(I.sw.W[0].t.replace(/^[^:]*: /, ''))}` : 'مستواك ماشي بثبات'}</h1>
+      <p class="mute">${esc(I.sw.W[0]?.d || '')}</p>
+      <div class="grid g3" style="margin-top:20px">
+        ${tcs.map(([k, o]) => `<div class="stat"><span class="lab">${TCLASS[k]}</span><span class="big" style="color:${TC_COLOR[k]}">${fmt(S.stats?.[k] ?? o.last)}</span><span class="small mute">${o.n} مباراة · أعلى ${fmt(o.peak)}${o.first && o.last ? ` · <b class="${o.last >= o.first ? 'win' : 'loss'}">${o.last >= o.first ? '+' : ''}${o.last - o.first}</b>` : ''}</span></div>`).join('')}
+      </div>
+      <div class="row" style="margin-top:22px">
+        <a class="btn" href="#insights">نقاط القوة والضعف</a>
+        <a class="btn ghost" href="#plan" style="color:#ecebe8;background:#ffffff14;border-color:#ffffff22">خطة التطوير</a>
+      </div>
+    </div>
+    <div class="hero-board"><div class="boardwrap" id="heroBoard"></div><p class="small mute" style="text-align:center;margin-top:8px">آخر مباراة: ضد ${esc(last.opp)} · ${fmtDate(last.end)}</p></div>
+  </section>
+
+  <section class="sec grid g2">
+    <div class="card"><h2>نقاط قوتك</h2><ul class="sw">${I.sw.S.slice(0, 4).map(s => `<li><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>حلّل مباريات أكثر عشان تبان.</span></li>'}</ul></div>
+    <div class="card"><h2>نقاط ضعفك</h2><ul class="sw weak">${I.sw.W.slice(0, 4).map(s => `<li><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>ما بان شي واضح للحين.</span></li>'}</ul></div>
+  </section>
+
+  <section class="sec card">
+    <div class="spread"><h2>تطور تقييمك</h2><div class="legend">${tcs.map(([k]) => `<span><i style="background:${TC_COLOR[k]}"></i>${TCLASS[k]}</span>`).join('')}</div></div>
+    <svg class="chart" id="rchart"></svg>
+  </section>
+
+  <section class="sec grid g2">
+    <div class="card">
+      <div class="spread"><h2>آخر المباريات</h2><a href="#games">الكل</a></div>
+      <table><tbody>${S.games.slice(0, 6).map(g => `<tr class="click" data-id="${esc(g.id)}"><td>${resBadge(g.res)}</td><td>${esc(g.opp)} <span class="mute small">${fmt(g.oppElo)}</span></td><td class="small mute">${esc(g.opening)}</td><td class="num">${myAcc(g) != null ? fmt1(myAcc(g)) + '%' : '—'}</td></tr>`).join('')}</tbody></table>
+    </div>
+    <div class="card">
+      <h2>تحليل المحرك</h2>
+      <p>${Object.keys(S.analyses).length ? `محلّل ${S.games.length - unanalyzed} من ${S.games.length} مباراة.` : 'ما حللنا أي مباراة للحين.'} كل ما حللت أكثر، صارت نقاط القوة والضعف أدق.</p>
+      ${I.engine ? bars([
+        { label: 'الدقة', value: I.engine.acc, text: fmt1(I.engine.acc) + '%' },
+        { label: 'الافتتاح', value: I.engine.phases.open.acc, text: fmt1(I.engine.phases.open.acc) + '%' },
+        { label: 'وسط اللعب', value: I.engine.phases.mid.acc, text: fmt1(I.engine.phases.mid.acc) + '%' },
+        { label: 'النهايات', value: I.engine.phases.end.acc, text: fmt1(I.engine.phases.end.acc) + '%' },
+      ]) : ''}
+      <div class="row" style="margin-top:16px">
+        <button type="button" id="an10" ${unanalyzed ? '' : 'disabled'}>حلّل آخر ${Math.min(10, unanalyzed) || 10} مباريات</button>
+        <button type="button" class="ghost" id="anAll" ${unanalyzed ? '' : 'disabled'}>حلّل الكل (${unanalyzed})</button>
+      </div>
+    </div>
+  </section>`;
+  const b = new Board($('#heroBoard'), S.prefs);
+  const r = review(last.id);
+  const c = new Chess(); last.sans.forEach(s => c.move(s));
+  if (last.color === 'b') b.flip('black');
+  const lm = r?.moves.at(-1);
+  b.show(c.fen(), { interactive: false, lastMove: lm ? [lm.from, lm.to] : undefined, icon: lm ? { sq: lm.to, cls: lm.cls } : null });
+  b.setEvalBar(null, true);
+  ratingChart($('#rchart'), I.byClass);
+  $$('tr[data-id]', v).forEach(tr => (tr.onclick = () => openGame(tr.dataset.id)));
+  $('#an10').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).slice(0, 10).map(g => g.id));
+  $('#anAll').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).map(g => g.id));
+  const re = () => route(); document.addEventListener('analyzed', re); cleanup.push(() => document.removeEventListener('analyzed', re));
+}
+
+function openGame(id) { S.current = id; ls.set('current', id); go('review'); }
+
+// ———————————————————— مبارياتي ————————————————————
+function games(v) {
+  if (needData(v)) return;
+  const f = ls.get('gfilter', { tc: 'all', res: 'all', color: 'all' });
+  const chips = (key, opts) => opts.map(([val, lab]) => `<button type="button" class="chip" data-k="${key}" data-v="${val}" aria-pressed="${f[key] === val}">${lab}</button>`).join('');
+  const tcs = [...new Set(S.games.map(g => g.tclass))];
+  const list = S.games.filter(g => (f.tc === 'all' || g.tclass === f.tc) && (f.res === 'all' || g.res === f.res) && (f.color === 'all' || g.color === f.color));
+  const LIMIT = 300;
+  v.innerHTML = `
+    <div class="spread"><h1>مبارياتي</h1><span class="mute">${list.length} مباراة</span></div>
+    <div class="filters">${chips('tc', [['all', 'الكل'], ...tcs.map(t => [t, TCLASS[t]])])}</div>
+    <div class="filters">${chips('res', [['all', 'كل النتائج'], ['win', 'فوز'], ['loss', 'خسارة'], ['draw', 'تعادل']])} ${chips('color', [['all', 'اللونين'], ['w', 'بالأبيض'], ['b', 'بالأسود']])}</div>
+    <div class="card" style="padding:8px">
+    <table class="stack"><thead><tr><th></th><th>الخصم</th><th>الافتتاحية</th><th>النوع</th><th class="num">النقلات</th><th class="num">دقتي</th><th>التاريخ</th><th></th></tr></thead>
+    <tbody>${list.slice(0, LIMIT).map(g => `<tr class="click" data-id="${esc(g.id)}"><td>${resBadge(g.res)}</td><td><b>${esc(g.opp)}</b> <span class="mute small">${fmt(g.oppElo)}</span> <span class="small mute">${g.color === 'w' ? '○' : '●'}</span></td><td class="small">${esc(g.opening)}</td><td class="small">${TCLASS[g.tclass]} <span class="mute">${esc(g.tc)}</span></td><td class="num">${Math.ceil(g.sans.length / 2)}</td><td class="num">${myAcc(g) != null ? fmt1(myAcc(g)) + '%' : '—'}</td><td class="small mute">${fmtDate(g.end)}</td><td>${S.analyses[g.id] ? '' : '<span class="tag">غير محلّلة</span>'}</td></tr>`).join('')}</tbody></table>
+    ${list.length > LIMIT ? `<p class="mute small" style="padding:8px">يعرض أحدث ${LIMIT}. استخدم الفلاتر للباقي.</p>` : ''}
+    </div>`;
+  $$('.chip', v).forEach(c => (c.onclick = () => { f[c.dataset.k] = c.dataset.v; ls.set('gfilter', f); route(); }));
+  $$('tr[data-id]', v).forEach(tr => (tr.onclick = () => openGame(tr.dataset.id)));
+  addEventListener('claude:export', ex); cleanup.push(() => removeEventListener('claude:export', ex));
+  function ex(e) { e.detail?.setRows?.('table', list.map(g => ({ النتيجة: g.res, الخصم: g.opp, التقييم: g.oppElo, الافتتاحية: g.opening, النوع: g.tc, التاريخ: fmtDate(g.end), الرابط: g.url }))); }
+}
+
+// ———————————————————— مراجعة المباراة ————————————————————
+function reviewView(v) {
+  if (needData(v)) return;
+  const g = byId(S.current) || S.games[0];
+  S.current = g.id;
+  let r = review(g.id);
+  const fens = [new Chess().fen()];
+  { const c = new Chess(); for (const s of g.sans) { c.move(s); fens.push(c.fen()); } }
+  const n = g.sans.length;
+  let p = n, explore = null; // explore: {chess, fens:[], base}
+  const top = g.color === 'w' ? 'b' : 'w';
+  const name = c => (c === 'w' ? g.white : g.black), elo = c => (c === 'w' ? g.wElo : g.bElo);
+  v.innerHTML = `
+  <div class="review">
+    <div class="boardcol">
+      <div class="player" id="pTop"></div>
+      <div class="boardwrap" id="rb"></div>
+      <div class="player" id="pBot"></div>
+      <div class="nav" id="nav"></div>
+    </div>
+    <div class="side">
+      <div class="card" style="padding:14px">
+        <div class="spread"><h2 style="margin:0">مراجعة المباراة</h2><span class="small mute">${TCLASS[g.tclass]} ${esc(g.tc)} · ${fmtDate(g.end)}</span></div>
+        <p class="small mute" style="margin:6px 0 0">${esc(g.white)} ضد ${esc(g.black)} · ${esc(g.result)} · ${esc(TERM[g.term] || '')} · ${esc(g.opening)}${g.url ? ` · <a href="${esc(g.url)}" target="_blank" rel="noopener">على chess.com</a>` : ''}</p>
+      </div>
+      <div id="rvBody"></div>
+    </div>
+  </div>`;
+  const board = new Board($('#rb'), S.prefs, { onUserMove: userMove });
+  if (S.prefs.autoflip && g.color === 'b') board.flip('black');
+  const ev = i => (S.analyses[g.id] ? unpack([S.analyses[g.id].evals[i]])[0] : null);
+
+  function body() {
+    const el = $('#rvBody');
+    if (!r) {
+      const queued = S.queue.includes(g.id) || S.running && !S.analyses[g.id];
+      el.innerHTML = `<div class="card"><h3>المباراة غير محلّلة</h3><p class="mute">التحليل يشتغل في متصفحك بمحرك Stockfish. ياخذ تقريباً ${Math.round(n * 0.4)} ثانية.</p><button type="button" id="doAn">${queued ? 'في الطابور…' : 'حلّل المباراة'}</button></div><div class="moves" id="mv" style="margin-top:12px"></div>`;
+      $('#doAn').onclick = () => { enqueue([g.id], true); $('#doAn').textContent = 'جاري التحليل…'; $('#doAn').disabled = true; };
+    } else {
+      const sw = r.sum.w, sb = r.sum.b;
+      el.innerHTML = `
+      <div class="card" style="padding:14px">
+        <svg class="evalgraph" id="eg" role="img" aria-label="مخطط التقييم"></svg>
+        <div class="acc-row" style="margin-top:12px">
+          <div class="acc-box w"><div class="small">${esc(g.white)}</div><div class="big">${fmt1(sw.acc)}</div><div class="small">الدقة</div></div>
+          <div class="acc-box b"><div class="small">${esc(g.black)}</div><div class="big">${fmt1(sb.acc)}</div><div class="small">الدقة</div></div>
+        </div>
+        <details style="margin-top:10px"><summary class="small" style="cursor:pointer">تفاصيل التصنيف</summary>
+        <table class="summary"><tbody>${CLASS_ORDER.map(k => `<tr><td class="num">${sw.counts[k]}</td><td>${classIcon(k)} ${CLASSES[k].ar}</td><td class="num">${sb.counts[k]}</td></tr>`).join('')}</tbody></table></details>
+      </div>
+      <div class="coach" id="coach"></div>
+      <div class="lines" id="lines"></div>
+      <div class="moves" id="mv"></div>`;
+      evalGraph();
+    }
+    $('#nav').innerHTML = [['first', '⏮', 'البداية'], ['prev', '◀', 'السابقة'], ['next', '▶', 'التالية'], ['last', '⏭', 'النهاية'], ['flip', '⇅', 'اقلب اللوحة']].map(([k, s, t]) => `<button type="button" class="ghost" data-k="${k}" aria-label="${t}" title="${t}">${s}</button>`).join('');
+    $('#nav').onclick = e => { const k = e.target.closest('button')?.dataset.k; if (k) nav(k); };
+    $('#mv').innerHTML = g.sans.map((s, i) => {
+      const m = r?.moves[i];
+      return `${i % 2 === 0 ? `<span class="n">${i / 2 + 1}.</span>` : ''}<button type="button" data-p="${i + 1}">${m && S.prefs.icons ? classIcon(m.cls) : ''}${esc(s)}</button>`;
+    }).join('');
+    $('#mv').onclick = e => { const b = e.target.closest('button[data-p]'); if (b) { explore = null; set(+b.dataset.p, false); } };
+    set(p, false);
+  }
+
+  function evalGraph() {
+    const svg = $('#eg'); if (!svg) return;
+    const draw = () => {
+      const W = svg.clientWidth || 400, H = 80;
+      const pts = fens.map((_, i) => [i, winPct(ev(i)?.lines?.[0])]);
+      const x = i => (i / Math.max(1, n)) * W, y = w => H - (w / 100) * H;
+      const path = `M0,${H} ` + pts.map(([i, w]) => `L${x(i).toFixed(1)},${y(w).toFixed(1)}`).join(' ') + ` L${W},${H} Z`;
+      const marks = r.moves.filter(m => ['blunder', 'mistake', 'miss', 'brilliant', 'great'].includes(m.cls)).map(m => `<circle cx="${x(m.ply + 1)}" cy="${y(winPct(ev(m.ply + 1)?.lines?.[0]))}" r="3.5" fill="${CLASSES[m.cls].color}" stroke="#fff" stroke-width="1"/>`).join('');
+      svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+      svg.innerHTML = `<path d="${path}" fill="#f2f1ee"/><line x1="0" x2="${W}" y1="${H / 2}" y2="${H / 2}" stroke="#888" stroke-dasharray="3 3"/>${marks}<line id="egcur" x1="0" x2="0" y1="0" y2="${H}" stroke="#81b64c" stroke-width="2"/>`;
+      cur();
+    };
+    const cur = () => { const l = $('#egcur'); if (l) { const xx = (p / Math.max(1, n)) * (svg.clientWidth || 400); l.setAttribute('x1', xx); l.setAttribute('x2', xx); } };
+    svg.onclick = e => { const rc = svg.getBoundingClientRect(); explore = null; set(Math.round(((e.clientX - rc.left) / rc.width) * n), false); };
+    const ro = new ResizeObserver(draw); ro.observe(svg); cleanup.push(() => ro.disconnect());
+    svg._cur = cur;
+  }
+
+  function players(clockAt) {
+    const clk = c => { if (!g.clocks?.length) return ''; let i = clockAt - 1; while (i >= 0 && (i % 2 === 0) !== (c === 'w')) i--; return fmtClock(i >= 0 ? g.clocks[i] : g.base); };
+    const pl = c => `<span>${c === 'w' ? '○' : '●'} ${esc(name(c))} <span class="mute small">${fmt(elo(c))}</span></span>${g.clocks?.length ? `<span class="clk">${clk(c)}</span>` : ''}`;
+    const flipped = board.orientation === 'black';
+    $('#pTop').innerHTML = pl(flipped ? 'w' : 'b');
+    $('#pBot').innerHTML = pl(flipped ? 'b' : 'w');
+  }
+
+  function set(np, sound = true) {
+    np = Math.max(0, Math.min(n, np));
+    if (sound && np === p + 1) { const c = new Chess(fens[p]); const m = c.move(g.sans[p]); moveSound(m, c); }
+    p = np;
+    const m = r?.moves[p - 1];
+    const lm = (() => { if (!p) return undefined; const c = new Chess(fens[p - 1]); const mm = c.move(g.sans[p - 1]); return [mm.from, mm.to]; })();
+    const arrows = [];
+    if (r && S.prefs.arrows) {
+      if (m && m.bestUci && m.bestUci !== m.uci && ['inaccuracy', 'mistake', 'miss', 'blunder'].includes(m.cls)) arrows.push({ orig: m.bestUci.slice(0, 2), dest: m.bestUci.slice(2, 4), brush: 'green' });
+      const nb = ev(p)?.lines?.[0]?.pv?.[0];
+      if (nb && p < n) arrows.push({ orig: nb.slice(0, 2), dest: nb.slice(2, 4), brush: 'blue' });
+    }
+    board.show(fens[p], { lastMove: lm, icon: m ? { sq: m.to, cls: m.cls } : null, arrows });
+    board.setEvalBar(r ? ev(p)?.lines?.[0] : null, !r);
+    players(p);
+    $$('#mv button').forEach(b => b.toggleAttribute('aria-current', +b.dataset.p === p));
+    const cb = $('#mv button[aria-current]'), box = $('#mv');
+    if (cb && box) { const t = cb.offsetTop; if (t < box.scrollTop || t > box.scrollTop + box.clientHeight - 36) box.scrollTop = t - box.clientHeight / 2; } else if (box && !p) box.scrollTop = 0;
+    $('#eg')?._cur?.();
+    if (r) {
+      $('#coach').innerHTML = m ? `${classIcon(m.cls)}<div><b style="color:${CLASSES[m.cls].color}">${CLASSES[m.cls].ar}</b><span>${esc(explain(m))}</span></div>` : `<div><b>بداية المباراة</b><span class="mute">استخدم الأسهم أو اضغط على أي نقلة.</span></div>`;
+      const e = ev(p);
+      $('#lines').innerHTML = (e?.lines || []).slice(0, S.prefs.lines).map(l => `<div><span class="ev">${evalText(l)}</span><span>${esc(pvToSan(fens[p], l.pv, 6).join(' '))}</span></div>`).join('');
+    }
+  }
+
+  // لما تحرك قطعة بنفسك: نطلع من المباراة ونحلل الموقف الجديد
+  function userMove(mv, chess) {
+    if (!explore) explore = { base: p, fens: [fens[p]] };
+    explore.fens.push(chess.fen());
+    board.show(chess.fen(), { lastMove: [mv.from, mv.to] });
+    $$('#mv button').forEach(b => b.removeAttribute('aria-current'));
+    if ($('#coach')) $('#coach').innerHTML = `<div><b>تحليل حر</b><span class="mute">أنت تجرب نقلات خارج المباراة. </span><button type="button" class="ghost sm" id="backGame">رجوع للمباراة</button></div>`;
+    $('#backGame') && ($('#backGame').onclick = () => { explore = null; set(p, false); });
+    liveEval(chess.fen());
+  }
+  function liveEval(fen) {
+    const eng = getLive(); eng.stop();
+    eng.analyze(fen, { depth: 18, multipv: S.prefs.lines, onInfo: lines => {
+      if (!explore) return;
+      board.setEvalBar(lines[0]);
+      if ($('#lines')) $('#lines').innerHTML = lines.slice(0, S.prefs.lines).map(l => `<div><span class="ev">${evalText(l)}</span><span>${esc(pvToSan(fen, l.pv, 6).join(' '))}</span><span class="mute">d${l.depth}</span></div>`).join('');
+    } });
+  }
+
+  function nav(k) {
+    if (k === 'flip') { board.flip(); set(p, false); return; }
+    if (explore) { explore = null; }
+    set(k === 'first' ? 0 : k === 'prev' ? p - 1 : k === 'next' ? p + 1 : n, k === 'next');
+  }
+  const key = e => {
+    if (e.target.closest('input,textarea,select')) return;
+    const map = { ArrowRight: 'next', ArrowLeft: 'prev', ArrowUp: 'first', ArrowDown: 'last', Home: 'first', End: 'last', f: 'flip' };
+    if (map[e.key]) { e.preventDefault(); nav(map[e.key]); }
+  };
+  addEventListener('keydown', key); cleanup.push(() => removeEventListener('keydown', key));
+  const onAn = e => { if (e.detail === g.id) { r = review(g.id); body(); } };
+  document.addEventListener('analyzed', onAn); cleanup.push(() => document.removeEventListener('analyzed', onAn));
+  body();
+  if (!r && !S.analyses[g.id] && !S.queue.includes(g.id)) { /* المستخدم يضغط زر التحليل */ }
+}
+
+// ———————————————————— القوة والضعف ————————————————————
+function insightsView(v) {
+  if (needData(v)) return;
+  const I = insights(), E = I.engine, T = I.time;
+  const opRows = c => I.openings.filter(o => o.color === c && o.n >= 2).slice(0, 8);
+  const opTable = c => `<table><thead><tr><th>الافتتاحية</th><th class="num">مباريات</th><th>النتائج</th><th class="num">نتيجتك</th></tr></thead><tbody>${opRows(c).map(o => `<tr><td>${esc(o.name)}</td><td class="num">${o.n}</td><td style="min-width:90px">${wdlBar(o)}</td><td class="num ${o.s >= 55 ? 'win' : o.s <= 45 ? 'loss' : ''}">${fmt(o.s)}%</td></tr>`).join('') || '<tr><td colspan="4" class="mute">ما في بيانات كافية</td></tr>'}</tbody></table>`;
+  const lossTotal = Object.values(I.terms.loss).reduce((s, x) => s + x, 0);
+  const winTotal = Object.values(I.terms.win).reduce((s, x) => s + x, 0);
+  const termBars = (o, tot, color) => bars(Object.entries(o).sort((a, b) => b[1] - a[1]).map(([k, c]) => ({ label: TERM[k] || k, value: pct(c, tot), text: pct(c, tot) + '%', color })));
+  const totalMine = E ? CLASS_ORDER.reduce((s, k) => s + (E.counts[k] || 0), 0) : 0;
+  v.innerHTML = `
+  <h1>نقاط القوة والضعف</h1>
+  <p class="mute">من ${I.total.n} مباراة${E ? `، منها ${E.n} محلّلة بالمحرك` : ''}. نتيجتك العامة ${fmt(I.total.s)}% (فوز ${I.total.w} · تعادل ${I.total.d} · خسارة ${I.total.l}).</p>
+  ${!E ? `<div class="card" style="border-color:#f0c02f"><b>حلّل مبارياتك بالمحرك</b> <span class="mute">عشان تطلع الدقة في كل مرحلة، والأخطاء الفادحة، والفرص الضائعة.</span> <a href="#home">من لوحتي</a></div>` : ''}
+  <section class="sec grid g2">
+    <div class="card"><h2>نقاط قوتك</h2><ul class="sw">${I.sw.S.map(s => `<li><span class="tag">${AREA[s.area]}</span><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>تحتاج بيانات أكثر.</span></li>'}</ul></div>
+    <div class="card"><h2>نقاط ضعفك (مرتبة بالأهمية)</h2><ul class="sw weak">${I.sw.W.map(s => `<li><span class="tag">${AREA[s.area]}</span><b>${esc(s.t)}</b><span>${esc(s.d)}</span></li>`).join('') || '<li><span>ما بان شي واضح للحين.</span></li>'}</ul></div>
+  </section>
+  ${E ? `<section class="sec grid g2">
+    <div class="card"><h2>الدقة حسب مرحلة اللعب</h2>
+      ${bars(['open', 'mid', 'end'].map(k => ({ label: { open: 'الافتتاح', mid: 'وسط اللعب', end: 'النهايات' }[k], value: E.phases[k].acc, text: fmt1(E.phases[k].acc) + '%' })))}
+      <p class="small mute" style="margin-top:12px">أخطاء كبيرة لكل ١٠٠ نقلة: الافتتاح ${fmt1(E.phases.open.badRate)} · الوسط ${fmt1(E.phases.mid.badRate)} · النهايات ${fmt1(E.phases.end.badRate)}</p>
+      ${E.pressure.rate != null ? `<p class="small mute">نسبة الأخطاء الكبيرة لما وقتك قليل ${fmt1(E.pressure.rate)}% مقابل ${fmt1(E.calm.rate)}% لما وقتك مرتاح.</p>` : ''}
+    </div>
+    <div class="card"><h2>تصنيف نقلاتك</h2>
+      ${bars(CLASS_ORDER.map(k => ({ label: `<span class="row" style="gap:6px">${classIcon(k)} ${CLASSES[k].ar}</span>`, value: pct(E.counts[k] || 0, totalMine) * 2, text: String(E.counts[k] || 0), color: CLASSES[k].color })))}
+    </div>
+  </section>
+  <section class="sec grid g3">
+    <div class="card stat"><span class="lab">الدقة المتوسطة</span><span class="big">${fmt1(E.acc)}%</span></div>
+    <div class="card stat"><span class="lab">أخطاء فادحة لكل مباراة</span><span class="big ${E.blunderPerGame >= 1 ? 'loss' : 'win'}">${fmt1(E.blunderPerGame)}</span></div>
+    <div class="card stat"><span class="lab">حسم المباريات الفايزة</span><span class="big">${E.convert.of ? pct(E.convert.won, E.convert.of) + '%' : '—'}</span><span class="small mute">${E.convert.won} من ${E.convert.of}</span></div>
+  </section>` : ''}
+  <section class="sec grid g2">
+    <div class="card"><h2>افتتاحياتك بالأبيض</h2>${opTable('w')}</div>
+    <div class="card"><h2>افتتاحياتك بالأسود</h2>${opTable('b')}</div>
+  </section>
+  <section class="sec grid g2">
+    <div class="card"><h2>كيف تخسر</h2>${termBars(I.terms.loss, lossTotal, 'var(--loss)') || '<p class="mute">ما في خسارات</p>'}
+      ${I.short?.of ? `<p class="small mute" style="margin-top:12px">${I.short.n} من ${I.short.of} خسارة انتهت قبل النقلة ٢٥.</p>` : ''}</div>
+    <div class="card"><h2>كيف تفوز</h2>${termBars(I.terms.win, winTotal, 'var(--win)') || '<p class="mute">ما في فوز</p>'}</div>
+  </section>
+  ${T?.n ? `<section class="sec card"><h2>إدارة الوقت</h2><div class="grid g4">
+    <div class="stat"><span class="lab">خساراتك بالوقت</span><span class="big">${fmt(T.timeoutLossShare)}%</span></div>
+    <div class="stat"><span class="lab">وقتك في أول ١٠ نقلات</span><span class="big">${fmt(T.openUse)}%</span><span class="small mute">من وقت المباراة</span></div>
+    <div class="stat"><span class="lab">مباريات وصلت فيها لضيق الوقت</span><span class="big">${fmt(T.lowShare)}%</span></div>
+    <div class="stat"><span class="lab">نتيجتك في ضيق الوقت</span><span class="big">${fmt(T.lowScore)}%</span><span class="small mute">مقابل ${fmt(T.normalScore)}% بدونه</span></div>
+  </div></section>` : ''}
+  <section class="sec grid g3">
+    <div class="card"><h2>حسب اللون</h2>${bars([{ label: 'بالأبيض', value: I.color.w.s, text: fmt(I.color.w.s) + '%' }, { label: 'بالأسود', value: I.color.b.s, text: fmt(I.color.b.s) + '%' }])}</div>
+    <div class="card"><h2>حسب تقييم الخصم</h2>${bars([{ label: 'أقوى منك', value: I.vsElo.higher.s, text: fmt(I.vsElo.higher.s) + '%' }, { label: 'نفس مستواك', value: I.vsElo.equal.s, text: fmt(I.vsElo.equal.s) + '%' }, { label: 'أضعف منك', value: I.vsElo.lower.s, text: fmt(I.vsElo.lower.s) + '%' }])}</div>
+    <div class="card"><h2>حسب وقت اليوم</h2>${bars(I.hours.filter(h => h.n).map(h => ({ label: `${h.name} <span class="mute small">(${h.n})</span>`, value: h.s, text: fmt(h.s) + '%' })))}
+      ${I.tilt?.after.n ? `<p class="small mute" style="margin-top:12px">بعد خسارة مباشرة: ${fmt(I.tilt.after.s)}% (${I.tilt.after.n} مباراة)</p>` : ''}</div>
+  </section>
+  <p class="small mute sec">النسبة = (فوز + نص التعادل) ÷ عدد المباريات. الدقة محسوبة بطريقتنا من تقييم Stockfish، فممكن تختلف شوي عن رقم chess.com.</p>`;
+}
+
+// ———————————————————— خطة التطوير ————————————————————
+function weekKey() { const d = new Date(); const day = (d.getDay() + 1) % 7; d.setDate(d.getDate() - day); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; }
+function plan(v) {
+  if (needData(v)) return;
+  const I = insights();
+  const tcs = Object.keys(I.byClass).filter(k => k !== 'daily');
+  const cfg = ls.get('plancfg', {});
+  const tclass = tcs.includes(cfg.tclass) ? cfg.tclass : tcs.sort((a, b) => I.byClass[b].n - I.byClass[a].n)[0];
+  const cur = I.byClass[tclass]?.last || 800;
+  const target = cfg.target || Math.ceil((cur + 200) / 100) * 100;
+  const P = buildPlan(I, target, tclass);
+  const wk = weekKey(), done = ls.get('plan:' + wk, {});
+  const snaps = ls.get('snaps', []);
+  const total = P.week.reduce((s, d) => s + d.items.length, 0), ticked = Object.values(done).filter(Boolean).length;
+  v.innerHTML = `
+  <h1>خطة التطوير</h1>
+  <div class="card grid g2" style="align-items:center">
+    <div>
+      <div class="row">
+        <label for="ptc">النوع</label><select id="ptc">${tcs.map(t => `<option value="${t}" ${t === tclass ? 'selected' : ''}>${TCLASS[t]}</option>`).join('')}</select>
+        <label for="ptg">هدفك</label><input id="ptg" type="number" min="100" max="3200" step="50" value="${target}" style="width:110px">
+      </div>
+      <p style="margin-top:14px;font-size:18px">تقييمك الحين <b>${fmt(P.cur)}</b>${P.gap > 0 ? `، باقي لك <b>${P.gap}</b> نقطة. مع تمرين منتظم (ساعة يومياً تقريباً) غالباً تاخذ <b>${P.months[0]}–${P.months[1]} شهور</b>.` : P.gap != null ? '. وصلت هدفك، ارفعه!' : ''}</p>
+      <p class="small mute">التقدير تقريبي جداً: يعتمد على وقتك والتزامك.</p>
+    </div>
+    <div><h3>تركيزك هالأسبوع</h3><div class="row">${P.focus.map(a => `<span class="tag" style="font-size:15px">${AREA[a]}</span>`).join('')}</div>
+      <p class="small mute" style="margin-top:10px">مختارة من أهم نقاط ضعفك. تتغير تلقائياً كل ما تحدثت بياناتك.</p>
+      <div class="meter" style="margin-top:12px"><i style="width:${pct(ticked, total)}%"></i></div><p class="small mute">${ticked} من ${total} مهمة هالأسبوع</p></div>
+  </div>
+  <section class="sec"><h2>برنامج الأسبوع</h2><div class="week">${P.week.map((d, i) => `<div class="day"><h3>${d.day}<span class="tag">${AREA[d.area]}</span></h3>${d.items.map((t, j) => `<label><input type="checkbox" data-k="${i}-${j}" ${done[`${i}-${j}`] ? 'checked' : ''}><span>${esc(t)}</span></label>`).join('')}</div>`).join('')}</div></section>
+  <section class="sec card"><div class="spread"><h2>سجل تقدمك</h2><button type="button" class="ghost sm" id="snap">سجّل وضعي اليوم</button></div>
+    ${snaps.length ? `<table><thead><tr><th>التاريخ</th><th class="num">تقييم ${TCLASS[tclass]}</th><th class="num">الدقة</th><th class="num">أخطاء فادحة/مباراة</th></tr></thead><tbody>${snaps.slice(-12).reverse().map(s => `<tr><td>${esc(s.date)}</td><td class="num">${fmt(s.r?.[tclass])}</td><td class="num">${fmt1(s.acc)}</td><td class="num">${fmt1(s.bpg)}</td></tr>`).join('')}</tbody></table>` : '<p class="mute">سجّل وضعك كل أسبوع عشان تشوف الفرق مع الوقت.</p>'}
+  </section>`;
+  $('#ptc').onchange = e => { ls.set('plancfg', { ...cfg, tclass: e.target.value, target: null }); route(); };
+  $('#ptg').onchange = e => { ls.set('plancfg', { ...cfg, tclass, target: +e.target.value }); route(); };
+  $$('.day input', v).forEach(c => (c.onchange = () => { done[c.dataset.k] = c.checked; ls.set('plan:' + wk, done); if (c.checked) play('correct'); }));
+  $('#snap').onclick = () => {
+    const d = new Date(); const date = fmtDate(d.getTime());
+    const s = { date, r: Object.fromEntries(Object.entries(I.byClass).map(([k, o]) => [k, o.last])), acc: I.engine?.acc ?? null, bpg: I.engine?.blunderPerGame ?? null };
+    ls.set('snaps', [...snaps.filter(x => x.date !== date), s]); toast('تم التسجيل'); route();
+  };
+}
+
+// ———————————————————— ألغاز من أخطائي ————————————————————
+function puzzleList() {
+  const out = [];
+  for (const g of S.games) {
+    const r = review(g.id); if (!r) continue;
+    for (const m of r.moves) if (m.color === g.color && ['blunder', 'mistake', 'miss'].includes(m.cls) && m.bestUci && m.epBest >= 45) {
+      const a = S.analyses[g.id].evals[m.ply];
+      const alt = a?.[1]; const second = alt && alt[3] ? alt[3].split(' ')[0] : null;
+      const secondOk = second && Math.abs(moverPct({ cp: alt[0] ?? undefined, mate: alt[1] ?? undefined }, m.color) - m.epBest) <= 3;
+      out.push({ id: g.id + ':' + m.ply, gid: g.id, fen: m.fenBefore, best: m.bestUci, alt: secondOk ? second : null, played: m.san, cls: m.cls, color: m.color, opp: g.opp, phase: m.phase });
+    }
+  }
+  return out;
+}
+function puzzles(v) {
+  if (needData(v)) return;
+  const list = puzzleList();
+  if (!list.length) { v.innerHTML = `<div class="empty card"><h2>ما في ألغاز للحين</h2><p>الألغاز تنصنع من أخطائك في المباريات المحللة. حلّل كم مباراة وارجع.</p><a class="btn" href="#home">حلّل مبارياتي</a></div>`; return; }
+  const prog = ls.get('puz', {});
+  let idx = list.findIndex(p => !prog[p.id]?.solved); if (idx < 0) idx = 0;
+  const solved = () => list.filter(p => prog[p.id]?.solved).length;
+  v.innerHTML = `
+  <div class="review">
+    <div class="boardcol"><div class="boardwrap" id="pb"></div></div>
+    <div class="side">
+      <div class="card"><h1 style="font-size:28px">ألغاز من أخطائي</h1><p class="mute">مواقف حقيقية من مبارياتك غلطت فيها. لقى النقلة اللي كان المفروض تلعبها.</p>
+        <div class="meter"><i id="pm"></i></div><p class="small mute" id="pc"></p></div>
+      <div class="coach" id="pcoach"></div>
+      <div class="row"><button type="button" class="ghost" id="hint">تلميح</button><button type="button" class="ghost" id="sol">الحل</button><button type="button" id="next">اللغز التالي</button></div>
+      <p class="small"><a href="#review" id="toGame">افتح المباراة الأصلية</a></p>
+    </div>
+  </div>`;
+  const board = new Board($('#pb'), S.prefs, { onUserMove: tryMove });
+  let P, tries = 0;
+  function load() {
+    P = list[idx]; tries = 0;
+    board.flip(P.color === 'w' ? 'white' : 'black');
+    board.show(P.fen, { onlyColor: P.color === 'w' ? 'white' : 'black' });
+    board.setEvalBar(null, true);
+    $('#pcoach').innerHTML = `<div><b>دورك تلعب بـ${P.color === 'w' ? 'الأبيض' : 'الأسود'}</b><span class="mute">في المباراة ضد ${esc(P.opp)} لعبت ${esc(P.played)} (${CLASSES[P.cls].ar}). وش الأفضل؟</span></div>`;
+    $('#pm').style.width = pct(solved(), list.length) + '%';
+    $('#pc').textContent = `اللغز ${idx + 1} من ${list.length} · حليت ${solved()}`;
+  }
+  function tryMove(m, chess) {
+    const u = m.from + m.to + (m.promotion || '');
+    const ok = u === P.best || u === P.alt || (P.best.length === 5 && u.slice(0, 4) === P.best.slice(0, 4) && m.promotion === 'q');
+    if (ok) {
+      setTimeout(() => play('correct'), 120);
+      prog[P.id] = { solved: true, tries: tries + 1 }; ls.set('puz', prog);
+      $('#pcoach').innerHTML = `${classIcon('best')}<div><b style="color:#81b64c">صح! ${esc(m.san)}</b><span class="mute">${tries ? `بعد ${tries + 1} محاولات.` : 'من أول محاولة.'}</span></div>`;
+      board.show(chess.fen(), { lastMove: [m.from, m.to], interactive: false });
+      $('#pm').style.width = pct(solved(), list.length) + '%';
+      $('#pc').textContent = `اللغز ${idx + 1} من ${list.length} · حليت ${solved()}`;
+    } else {
+      tries++; setTimeout(() => play('wrong'), 120);
+      $('#pcoach').innerHTML = `${classIcon('mistake')}<div><b style="color:#f59b4e">${esc(m.san)} مو هي</b><span class="mute">جرب مرة ثانية.</span></div>`;
+      setTimeout(() => board.show(P.fen, { onlyColor: P.color === 'w' ? 'white' : 'black' }), 500);
+    }
+  }
+  $('#hint').onclick = () => { board.cg.setAutoShapes([{ orig: P.best.slice(0, 2), brush: 'yellow' }]); };
+  $('#sol').onclick = () => { board.cg.setAutoShapes([{ orig: P.best.slice(0, 2), dest: P.best.slice(2, 4), brush: 'green' }]); prog[P.id] = { ...(prog[P.id] || {}), seen: true }; ls.set('puz', prog); };
+  $('#next').onclick = () => { idx = (idx + 1) % list.length; load(); };
+  $('#toGame').onclick = e => { e.preventDefault(); openGame(P.gid); };
+  load();
+}
+
+// ———————————————————— تحليل حر ————————————————————
+function analysis(v) {
+  v.innerHTML = `
+  <div class="review">
+    <div class="boardcol"><div class="boardwrap" id="ab"></div></div>
+    <div class="side">
+      <div class="card"><h1 style="font-size:28px">تحليل حر</h1><p class="mute">حرك القطع بنفسك للطرفين، والمحرك يقيّم الموقف مباشرة.</p></div>
+      <div class="lines" id="alines"></div>
+      <div class="moves" id="amv" style="grid-template-columns:40px 1fr 1fr;min-height:60px"></div>
+      <div class="nav"><button type="button" class="ghost" id="aundo" title="تراجع" aria-label="تراجع">↶</button><button type="button" class="ghost" id="aflip" title="اقلب" aria-label="اقلب اللوحة">⇅</button><button type="button" class="ghost" id="areset" title="من البداية" aria-label="من البداية">⟲</button><button type="button" class="ghost" id="acopy" title="انسخ FEN" aria-label="انسخ FEN">FEN</button><button type="button" class="ghost" id="aeng" title="المحرك" aria-label="تشغيل أو إيقاف المحرك">⚙</button></div>
+      <div class="card"><label for="afen">الصق FEN أو PGN</label><textarea id="afen" style="min-height:70px" placeholder="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"></textarea><button type="button" class="ghost sm" id="aload" style="margin-top:8px">حمّل</button></div>
+    </div>
+  </div>`;
+  let game = new Chess(), engOn = true;
+  const board = new Board($('#ab'), S.prefs, { onUserMove: m => { game.move(m.san); refresh(); } });
+  function refresh() {
+    const h = game.history({ verbose: true }); const last = h.at(-1);
+    board.show(game.fen(), { lastMove: last ? [last.from, last.to] : undefined });
+    $('#amv').innerHTML = game.history().map((s, i) => `${i % 2 === 0 ? `<span class="n">${i / 2 + 1}.</span>` : ''}<button type="button">${esc(s)}</button>`).join('');
+    evalNow();
+  }
+  function evalNow() {
+    const eng = getLive(); eng.stop();
+    if (!engOn) { $('#alines').innerHTML = '<div class="mute">المحرك متوقف</div>'; board.setEvalBar(null, true); return; }
+    const fen = game.fen();
+    eng.analyze(fen, { depth: 20, multipv: 3, onInfo: lines => {
+      if (game.fen() !== fen) return;
+      board.setEvalBar(lines[0]);
+      $('#alines').innerHTML = lines.map(l => `<div><span class="ev">${evalText(l)}</span><span>${esc(pvToSan(fen, l.pv, 7).join(' '))}</span><span class="mute">d${l.depth}</span></div>`).join('');
+    } }).then(r => { if (game.fen() === fen && r.lines[0]?.pv?.length === 0) { board.setEvalBar(r.lines[0]); $('#alines').innerHTML = `<div>${evalText(r.lines[0])}</div>`; } });
+  }
+  $('#aundo').onclick = () => { game.undo(); refresh(); };
+  $('#aflip').onclick = () => board.flip();
+  $('#areset').onclick = () => { game = new Chess(); refresh(); };
+  $('#acopy').onclick = () => navigator.clipboard?.writeText(game.fen()).then(() => toast('انسخ FEN'), () => toast(game.fen(), 6000));
+  $('#aeng').onclick = () => { engOn = !engOn; evalNow(); };
+  $('#aload').onclick = () => {
+    const t = $('#afen').value.trim(); if (!t) return;
+    try { const c = new Chess(); if (t.includes('/') && !t.includes('[') && !/\d\./.test(t)) c.load(t); else c.loadPgn(t); game = c; refresh(); }
+    catch { toast('الصيغة غير صحيحة'); }
+  };
+  refresh();
+}
+
+// ———————————————————— التضبيطات ————————————————————
+function prefs(v) {
+  const P = S.prefs;
+  const toggle = (k, lab) => `<div class="field"><label for="p_${k}">${lab}</label><input type="checkbox" class="switch" id="p_${k}" data-k="${k}" ${P[k] ? 'checked' : ''}></div>`;
+  const select = (k, lab, opts) => `<div class="field"><label for="p_${k}">${lab}</label><select id="p_${k}" data-k="${k}">${opts.map(([val, t]) => `<option value="${val}" ${String(P[k]) === String(val) ? 'selected' : ''}>${t}</option>`).join('')}</select></div>`;
+  v.innerHTML = `
+  <h1>التضبيطات</h1>
+  <div class="prefs">
+    <div class="card">
+      <h2>اللوحة</h2>
+      <div class="swatches" id="sw">${Object.entries(THEMES).map(([k, t]) => `<button type="button" class="swatch" data-t="${k}" aria-pressed="${P.theme === k}" title="${t.ar}" aria-label="${t.ar}"><i style="background:${t.light}"></i><i style="background:${t.dark}"></i><i style="background:${t.dark}"></i><i style="background:${t.light}"></i></button>`).join('')}</div>
+      ${select('anim', 'سرعة حركة القطع', [[0, 'بدون'], [120, 'سريعة'], [200, 'عادية'], [320, 'بطيئة']])}
+      ${toggle('coords', 'إظهار الإحداثيات')}
+      ${toggle('legal', 'إظهار النقلات الممكنة')}
+      ${toggle('icons', 'أيقونات تصنيف النقلات')}
+      ${toggle('arrows', 'أسهم أفضل نقلة')}
+      ${toggle('evalbar', 'شريط التقييم')}
+      ${toggle('autoflip', 'اقلب اللوحة تلقائياً لما ألعب بالأسود')}
+      <h2 style="margin-top:24px">الصوت</h2>
+      ${toggle('sound', 'الأصوات')}
+      <div class="field"><label for="p_vol">مستوى الصوت</label><input type="range" id="p_vol" min="0" max="1" step="0.05" value="${P.vol}" style="width:160px"></div>
+      <div class="row" style="padding-top:12px">${[['move', 'حركة'], ['capture', 'أكل'], ['castle', 'تبييت'], ['check', 'كش'], ['promote', 'ترقية'], ['mate', 'كش مات']].map(([k, t]) => `<button type="button" class="ghost sm" data-snd="${k}">${t}</button>`).join('')}</div>
+      <h2 style="margin-top:24px">المحرك</h2>
+      ${select('depth', 'عمق التحليل', [[10, '10 (سريع)'], [12, '12'], [14, '14 (موصى به)'], [16, '16'], [18, '18 (بطيء وأدق)']])}
+      ${select('lines', 'عدد خطوط المحرك', [[1, '1'], [2, '2'], [3, '3']])}
+      <p class="small mute">Stockfish 19 (النسخة الخفيفة) يشتغل داخل متصفحك.</p>
+    </div>
+    <div><div class="card" style="position:sticky;top:80px"><h3>معاينة</h3><div class="boardwrap" id="pv"></div><p class="small mute" style="margin-top:8px">جرّب تحرك القطع.</p></div></div>
+  </div>`;
+  const b = new Board($('#pv'), P, { onUserMove: () => {} });
+  b.show('r1bqk2r/pppp1ppp/2n2n2/2b1p3/2B1P3/3P1N2/PPP2PPP/RNBQK2R w KQkq - 1 5', { icon: { sq: 'c5', cls: 'best' }, arrows: P.arrows ? [{ orig: 'e1', dest: 'g1', brush: 'green' }] : [], lastMove: ['f8', 'c5'] });
+  b.setEvalBar({ cp: 35 });
+  const save = () => { ls.set('prefs', P); soundPrefs(P); b.updatePrefs(P); };
+  $$('#sw .swatch').forEach(s => (s.onclick = () => { P.theme = s.dataset.t; applyTheme(P.theme); $$('#sw .swatch').forEach(x => x.setAttribute('aria-pressed', x === s)); save(); }));
+  $$('input.switch', v).forEach(c => (c.onchange = () => { P[c.dataset.k] = c.checked; save(); }));
+  $$('select[data-k]', v).forEach(s => (s.onchange = () => { P[s.dataset.k] = +s.value; save(); }));
+  $('#p_vol').oninput = e => { P.vol = +e.target.value; save(); };
+  $('#p_vol').onchange = () => play('move');
+  $$('[data-snd]', v).forEach(bn => (bn.onclick = () => play(bn.dataset.snd)));
+}
+
+// ———————————————————— ربط الحساب ————————————————————
+function account(v) {
+  const now = new Date();
+  const months = Array.from({ length: 24 }, (_, i) => { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); return [d.getFullYear(), d.getMonth() + 1]; });
+  v.innerHTML = `
+  <h1>ربط حسابك في chess.com</h1>
+  <div class="grid g2">
+    <div class="card">
+      <h2>١. اسم المستخدم</h2>
+      <p class="mute">يكفي اسم المستخدم. ما نحتاج كلمة السر: بياناتك في chess.com عامة لأي أحد يعرف اسمك.</p>
+      <form id="uform" class="row"><input id="uname" autocomplete="off" placeholder="مثلاً: my_username" value="${esc(S.demo ? '' : S.user)}" style="flex:1;direction:ltr"><button type="submit">اربط وجيب مبارياتي</button></form>
+      <p id="ustat" class="small" style="margin-top:12px"></p>
+      <div class="meter" id="umeter" hidden><i></i></div>
+    </div>
+    <div class="card">
+      <h2>٢. أو ارفع ملفات PGN</h2>
+      <p class="mute">إذا الاتصال المباشر ما اشتغل: افتح روابط الأشهر تحت (كل رابط ينزّل مبارياتك في ذاك الشهر)، وبعدها اسحب الملفات هنا.</p>
+      <div class="drop" id="drop"><p>اسحب ملفات .pgn هنا</p><input type="file" id="files" accept=".pgn,text/plain" multiple></div>
+      <details style="margin-top:12px"><summary style="cursor:pointer">أو الصق نص PGN</summary><textarea id="paste"></textarea><button type="button" class="ghost sm" id="pasteGo" style="margin-top:8px">استورد</button></details>
+    </div>
+  </div>
+  <section class="sec card"><h2>روابط تنزيل مبارياتك شهر بشهر</h2><p class="mute small" id="mhint">اكتب اسم المستخدم فوق عشان تطلع الروابط.</p><div class="months" id="months"></div></section>
+  <section class="sec card"><h2>بياناتك</h2>
+    <p class="mute">كل شي محفوظ في متصفحك هذا بس. ${S.demo ? 'الحين تشوف بيانات تجريبية.' : `عندك ${S.games.length} مباراة و${Object.keys(S.analyses).length} تحليل.`}</p>
+    <div class="row"><button type="button" class="ghost" id="refresh" ${S.demo ? 'disabled' : ''}>حدّث مبارياتي</button><button type="button" class="ghost" id="wipe">امسح بياناتي من هذا المتصفح</button></div>
+    <div id="wipeAsk" hidden style="margin-top:12px"><p><b>متأكد؟</b> بتنمسح المباريات والتحليلات المحفوظة هنا.</p><div class="row"><button type="button" id="wipeYes" style="background:var(--bad);box-shadow:none">إيه، امسح</button><button type="button" class="ghost" id="wipeNo">لا</button></div></div>
+  </section>`;
+  const monthsLinks = u => {
+    $('#months').innerHTML = u ? months.map(([y, m]) => `<a href="${esc(monthPgnUrl(u, y, m))}" target="_blank" rel="noopener">${y}/${String(m).padStart(2, '0')}</a>`).join('') : '';
+    $('#mhint').textContent = u ? 'كل رابط يفتح أو ينزّل ملف PGN لذاك الشهر. الأشهر اللي ما لعبت فيها بتكون فاضية.' : 'اكتب اسم المستخدم فوق عشان تطلع الروابط.';
+  };
+  monthsLinks($('#uname').value.trim());
+  $('#uname').oninput = e => monthsLinks(e.target.value.trim());
+  const stat = (t, cls = '') => { $('#ustat').className = 'small ' + cls; $('#ustat').textContent = t; };
+
+  async function connect(u) {
+    stat('أتأكد من الاتصال بـ chess.com…');
+    if (!(await canReachApi(u))) {
+      stat('هذي الصفحة ما تقدر تتصل بـ chess.com مباشرة (المتصفح يمنعها). استعمل الطريقة الثانية: نزّل ملفات الأشهر من الروابط تحت وارفعها.', 'loss');
+      setUser(u, false); monthsLinks(u); return;
+    }
+    try {
+      const { profile, stats } = await fetchProfile(u);
+      setUser(profile.username || u, true);
+      const st = {}; for (const k of ['bullet', 'blitz', 'rapid', 'daily']) { const x = stats?.['chess_' + k]?.last?.rating; if (x) st[k] = x; }
+      S.stats = st; idb.set('stats:' + S.user.toLowerCase(), st);
+      const cache = (await idb.get('months:' + S.user.toLowerCase())) || {};
+      $('#umeter').hidden = false;
+      const res = await fetchAllGames(S.user, cache, (i, n, m) => { stat(`أجيب مبارياتك… ${m || ''} (${i}/${n})`); $('#umeter i').style.width = pct(i, n) + '%'; });
+      await idb.set('months:' + S.user.toLowerCase(), res);
+      mergeGames(Object.values(res).flatMap(x => x.games));
+      await saveGames();
+      stat(`تم! ${S.games.length} مباراة.`, 'win'); toast(`تم جلب ${S.games.length} مباراة`);
+      setTimeout(() => go('home'), 800);
+    } catch (e) {
+      stat(e.status === 404 ? 'ما لقيت هذا الاسم في chess.com.' : 'صار خطأ في الاتصال. جرّب مرة ثانية أو ارفع الملفات.', 'loss');
+    }
+  }
+  function setUser(u, clear) {
+    if (S.demo || (S.user && S.user.toLowerCase() !== u.toLowerCase())) { S.games = []; S.analyses = {}; S.reviews = {}; dirty(); }
+    S.demo = false; S.user = u; ls.set('user', u); updateChrome();
+  }
+  $('#uform').onsubmit = e => { e.preventDefault(); const u = $('#uname').value.trim(); if (u) connect(u); };
+  $('#refresh').onclick = () => S.user && connect(S.user);
+
+  async function importText(text) {
+    let u = $('#uname').value.trim() || (S.demo ? '' : S.user);
+    if (!u) { u = guessUser(text); $('#uname').value = u; }
+    if (!u) { stat('اكتب اسم المستخدم أول.', 'loss'); return; }
+    setUser(u);
+    const list = importPgnText(text, u);
+    if (!list.length) { stat(`ما لقيت مباريات لـ ${u} في الملف.`, 'loss'); return; }
+    mergeGames(list); await saveGames();
+    stat(`تمت إضافة ${list.length} مباراة. المجموع ${S.games.length}.`, 'win'); toast(`أضفت ${list.length} مباراة`);
+  }
+  const readFiles = async files => { let t = ''; for (const f of files) t += '\n\n' + (await f.text()); importText(t); };
+  $('#files').onchange = e => readFiles(e.target.files);
+  const drop = $('#drop');
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+  drop.ondragleave = () => drop.classList.remove('over');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('over'); readFiles(e.dataTransfer.files); };
+  $('#pasteGo').onclick = () => importText($('#paste').value);
+  $('#wipe').onclick = () => ($('#wipeAsk').hidden = false);
+  $('#wipeNo').onclick = () => ($('#wipeAsk').hidden = true);
+  $('#wipeYes').onclick = async () => { await idb.clear(); ['user', 'current', 'puz', 'snaps'].forEach(k => ls.set(k, null)); location.hash = 'home'; location.reload(); };
+}
+
+boot();
