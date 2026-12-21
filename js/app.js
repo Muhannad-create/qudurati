@@ -8,8 +8,9 @@ import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct,
 import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, monthPgnUrl } from './data.js';
 import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
 import { openingLessons, repertoire } from './openings.js';
+import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
 
-const DEFAULT_PREFS = { theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
+const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
 const S = {
   prefs: { ...DEFAULT_PREFS, ...ls.get('prefs', {}) },
   user: ls.get('user', ''), games: [], analyses: {}, reviews: {}, demo: false, stats: null, profile: null,
@@ -78,7 +79,7 @@ function mergeGames(list) {
 async function saveGames() { if (!S.demo && S.user) await idb.set('games:' + S.user.toLowerCase(), S.games); }
 
 async function boot() {
-  applyTheme(S.prefs.theme); soundPrefs(S.prefs);
+  applyTheme(S.prefs.theme); soundPrefs(S.prefs); document.documentElement.dataset.theme = S.prefs.ui;
   await loadBook();
   // ملف بيانات جاهز (أجهّزه لك أنا من حسابك) إذا موجود
   let manifest = null;
@@ -151,18 +152,19 @@ async function runQueue() {
 $('#jobstop').onclick = () => { S.stopJob = true; S.queue = []; batchEng?.stop(); };
 
 // ———————————————————— التنقل ————————————————————
-const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, puzzles, analysis, prefs, account };
+const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, bot: botView, puzzles: puzzlesView, analysis, prefs, account };
 function route() {
   cleanup.forEach(f => { try { f(); } catch {} }); cleanup = [];
   liveEng?.stop();
   const name = (location.hash.slice(1) || 'home').split('-')[0];
   const fn = VIEWS[name] || home;
-  $$('#tabs a').forEach(a => a.toggleAttribute('aria-current', a.getAttribute('href') === '#' + name));
+  $$('#tabs a, #prefsLink').forEach(a => a.toggleAttribute('aria-current', a.getAttribute('href') === '#' + name));
   const v = $('#view'); v.innerHTML = '';
   fn(v);
   scrollTo(0, 0);
 }
 const go = h => { if (location.hash === '#' + h) route(); else location.hash = h; };
+initTrain({ S, lite, getLive, go, openGame: id => openGame(id), cleanup: f => cleanup.push(f), curTc, tcChips, bindTcChips });
 
 // ———————————————————— عناصر مشتركة ————————————————————
 const RES_AR = { win: 'ف', loss: 'خ', draw: 'ت' };
@@ -355,7 +357,7 @@ function reviewView(v) {
       <div class="moves" id="mv"></div>`;
       evalGraph();
     }
-    $('#nav').innerHTML = [['first', '⏮', 'البداية'], ['prev', '◀', 'السابقة'], ['next', '▶', 'التالية'], ['last', '⏭', 'النهاية'], ['flip', '⇅', 'اقلب اللوحة']].map(([k, s, t]) => `<button type="button" class="ghost" data-k="${k}" aria-label="${t}" title="${t}">${s}</button>`).join('');
+    $('#nav').innerHTML = navButtons();
     $('#nav').onclick = e => { const k = e.target.closest('button')?.dataset.k; if (k) nav(k); };
     $('#mv').innerHTML = g.sans.map((s, i) => {
       const m = r?.moves[i];
@@ -676,100 +678,45 @@ function autoPlan(v) {
   };
 }
 
-// ———————————————————— ألغاز من أخطائي ————————————————————
-function puzzleList() {
-  const out = [];
-  for (const g of S.games) {
-    const r = lite(g.id); if (!r) continue;
-    for (const m of r.bad) {
-      const color = m.p % 2 ? 'b' : 'w';
-      if (color !== g.color || !m.b || m.e < 45) continue;
-      const a = S.analyses[g.id].evals[m.p];
-      const alt = a?.[1]; const second = alt && alt[3] ? alt[3].split(' ')[0] : null;
-      const secondOk = second && Math.abs(moverPct({ cp: alt[0] ?? undefined, mate: alt[1] ?? undefined }, color) - m.e) <= 3;
-      out.push({ id: g.id + ':' + m.p, gid: g.id, fen: m.f, best: m.b, alt: secondOk ? second : null, played: m.s, cls: m.c, color, opp: g.opp });
-    }
-  }
-  return out;
-}
-function puzzles(v) {
-  if (needData(v)) return;
-  const list = puzzleList();
-  if (!list.length) { v.innerHTML = `<div class="empty card"><h2>ما في ألغاز للحين</h2><p>الألغاز تنصنع من أخطائك في المباريات المحللة. حلّل كم مباراة وارجع.</p><a class="btn" href="#home">حلّل مبارياتي</a></div>`; return; }
-  const prog = ls.get('puz', {});
-  let idx = list.findIndex(p => !prog[p.id]?.solved); if (idx < 0) idx = 0;
-  const solved = () => list.filter(p => prog[p.id]?.solved).length;
-  v.innerHTML = `
-  <div class="review">
-    <div class="boardcol"><div class="boardwrap" id="pb"></div></div>
-    <div class="side">
-      <div class="card"><h1 style="font-size:28px">ألغاز من أخطائي</h1><p class="mute">مواقف حقيقية من مبارياتك غلطت فيها. لقى النقلة اللي كان المفروض تلعبها.</p>
-        <div class="meter"><i id="pm"></i></div><p class="small mute" id="pc"></p></div>
-      <div class="coach" id="pcoach"></div>
-      <div class="row"><button type="button" class="ghost" id="hint">تلميح</button><button type="button" class="ghost" id="sol">الحل</button><button type="button" id="next">اللغز التالي</button></div>
-      <p class="small"><a href="#review" id="toGame">افتح المباراة الأصلية</a></p>
-    </div>
-  </div>`;
-  const board = new Board($('#pb'), S.prefs, { onUserMove: tryMove });
-  let P, tries = 0;
-  function load() {
-    P = list[idx]; tries = 0; board._shown = false;
-    board.flip(P.color === 'w' ? 'white' : 'black');
-    board.show(P.fen, { onlyColor: P.color === 'w' ? 'white' : 'black' });
-    board.setEvalBar(null, true);
-    $('#pcoach').innerHTML = `<div><b>دورك تلعب بـ${P.color === 'w' ? 'الأبيض' : 'الأسود'}</b><span class="mute">في المباراة ضد ${esc(P.opp)} لعبت ${esc(P.played)} (${CLASSES[P.cls].ar}). وش الأفضل؟</span></div>`;
-    $('#pm').style.width = pct(solved(), list.length) + '%';
-    $('#pc').textContent = `اللغز ${idx + 1} من ${list.length} · حليت ${solved()}`;
-  }
-  function tryMove(m, chess) {
-    const u = m.from + m.to + (m.promotion || '');
-    const ok = u === P.best || u === P.alt || (P.best.length === 5 && u.slice(0, 4) === P.best.slice(0, 4) && m.promotion === 'q');
-    if (ok) {
-      setTimeout(() => play('correct'), 120);
-      prog[P.id] = { solved: true, tries: tries + 1 }; ls.set('puz', prog);
-      $('#pcoach').innerHTML = `${classIcon('best')}<div><b style="color:#81b64c">صح! ${esc(m.san)}</b><span class="mute">${tries ? `بعد ${tries + 1} محاولات.` : 'من أول محاولة.'}</span></div>`;
-      board.show(chess.fen(), { lastMove: [m.from, m.to], interactive: false });
-      $('#pm').style.width = pct(solved(), list.length) + '%';
-      $('#pc').textContent = `اللغز ${idx + 1} من ${list.length} · حليت ${solved()}`;
-    } else {
-      tries++; setTimeout(() => play('wrong'), 120);
-      $('#pcoach').innerHTML = `${classIcon('mistake')}<div><b style="color:#f59b4e">${esc(m.san)} مو هي</b><span class="mute">جرب مرة ثانية.</span></div>`;
-      setTimeout(() => board.show(P.fen, { onlyColor: P.color === 'w' ? 'white' : 'black' }), 500);
-    }
-  }
-  $('#hint').onclick = () => { board.cg.setAutoShapes([{ orig: P.best.slice(0, 2), brush: 'yellow' }]); };
-  $('#sol').onclick = () => { board.cg.setAutoShapes([{ orig: P.best.slice(0, 2), dest: P.best.slice(2, 4), brush: 'green' }]); prog[P.id] = { ...(prog[P.id] || {}), seen: true }; ls.set('puz', prog); };
-  $('#next').onclick = () => { idx = (idx + 1) % list.length; load(); };
-  $('#toGame').onclick = e => { e.preventDefault(); openGame(P.gid); };
-  load();
-}
-
 // ———————————————————— تحليل حر ————————————————————
 function analysis(v) {
   v.innerHTML = `
   <div class="review">
-    <div class="boardcol"><div class="boardwrap" id="ab"></div></div>
+    <div class="boardcol"><div class="boardwrap" id="ab"></div><div class="nav" id="anav">${navButtons()}</div></div>
     <div class="side">
-      <div class="card"><h1 style="font-size:28px">تحليل حر</h1><p class="mute">حرك القطع بنفسك للطرفين، والمحرك يقيّم الموقف مباشرة.</p></div>
+      <div class="card"><h1 class="ptitle">تحليل حر</h1><p class="mute small">حرك القطع بنفسك للطرفين، والمحرك يقيّم الموقف مباشرة. الأسهم في الكيبورد تمشي بين النقلات.</p></div>
       <div class="lines" id="alines"></div>
-      <div class="moves" id="amv" style="grid-template-columns:40px 1fr 1fr;min-height:60px"></div>
-      <div class="nav"><button type="button" class="ghost" id="aundo" title="تراجع" aria-label="تراجع">↶</button><button type="button" class="ghost" id="aflip" title="اقلب" aria-label="اقلب اللوحة">⇅</button><button type="button" class="ghost" id="areset" title="من البداية" aria-label="من البداية">⟲</button><button type="button" class="ghost" id="acopy" title="انسخ FEN" aria-label="انسخ FEN">FEN</button><button type="button" class="ghost" id="aeng" title="المحرك" aria-label="تشغيل أو إيقاف المحرك">⚙</button></div>
+      <div class="moves" id="amv" style="min-height:60px"></div>
+      <div class="row btnrow"><button type="button" class="ghost" id="areset">من البداية</button><button type="button" class="ghost" id="acopy">انسخ FEN</button><button type="button" class="ghost" id="aeng">المحرك: شغّال</button></div>
       <div class="card"><label for="afen">الصق FEN أو PGN</label><textarea id="afen" style="min-height:70px" placeholder="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"></textarea><button type="button" class="ghost sm" id="aload" style="margin-top:8px">حمّل</button></div>
     </div>
   </div>`;
-  let game = new Chess(), engOn = true;
+  let base = new Chess().fen(), line = [], cur = 0, engOn = true;
   const pend = S.pendingAnalysis; S.pendingAnalysis = null;
-  if (pend) for (const s of pend.line) game.move(s);
-  const board = new Board($('#ab'), S.prefs, { onUserMove: m => { game.move(m.san); refresh(); } });
+  if (pend) { line = [...pend.line]; cur = line.length; }
+  const board = new Board($('#ab'), S.prefs, { onUserMove: m => {
+    if (line[cur] === m.san) cur++; else { line = line.slice(0, cur); line.push(m.san); cur++; }
+    refresh(false);
+  } });
   if (pend?.color === 'b') board.flip('black');
-  function refresh() {
-    const h = game.history({ verbose: true }); const last = h.at(-1);
+  const posAt = n => { const c = new Chess(base); for (let i = 0; i < n; i++) c.move(line[i]); return c; };
+  const startPly = () => { const c = new Chess(base); return (c.moveNumber() - 1) * 2 + (c.turn() === 'b' ? 1 : 0); };
+  let game = posAt(cur);
+  function refresh(sound) {
+    game = posAt(cur);
+    const last = game.history({ verbose: true }).at(-1);
     board.show(game.fen(), { lastMove: last ? [last.from, last.to] : undefined });
-    $('#amv').innerHTML = game.history().map((s, i) => `${i % 2 === 0 ? `<span class="n">${i / 2 + 1}.</span>` : ''}<button type="button">${esc(s)}</button>`).join('');
+    if (sound && last) moveSound(last, game);
+    const sp = startPly();
+    let h = '';
+    line.forEach((s, i) => { const ply = sp + i; if (ply % 2 === 0) h += `<span class="n">${ply / 2 + 1}.</span>`; else if (i === 0) h += `<span class="n">${(ply + 1) / 2}.</span><span class="dots">…</span>`; h += `<button type="button" data-i="${i + 1}" ${i + 1 === cur ? 'aria-current="true"' : ''}>${esc(s)}</button>`; });
+    const mv = $('#amv'); mv.innerHTML = h;
+    const b = mv.querySelector('[aria-current]'); mv.scrollTop = b ? b.offsetTop - mv.clientHeight / 2 : 0;
     evalNow();
   }
   function evalNow() {
     const eng = getLive(); eng.stop();
+    $('#aeng').textContent = engOn ? 'المحرك: شغّال' : 'المحرك: متوقف';
     if (!engOn) { $('#alines').innerHTML = '<div class="mute">المحرك متوقف</div>'; board.setEvalBar(null, true); return; }
     const fen = game.fen();
     eng.analyze(fen, { depth: 20, multipv: 3, onInfo: lines => {
@@ -778,17 +725,29 @@ function analysis(v) {
       box.innerHTML = lines.map(l => `<div><span class="ev">${evalText(l)}</span><span>${esc(pvToSan(fen, l.pv, 7).join(' '))}</span><span class="mute">d${l.depth}</span></div>`).join('');
     } }).then(r => { if ($('#alines') && game.fen() === fen && r.lines[0]?.pv?.length === 0) { board.setEvalBar(r.lines[0]); $('#alines').innerHTML = `<div>${evalText(r.lines[0])}</div>`; } });
   }
-  $('#aundo').onclick = () => { game.undo(); refresh(); };
-  $('#aflip').onclick = () => board.flip();
-  $('#areset').onclick = () => { game = new Chess(); refresh(); };
+  function nav(k) {
+    if (k === 'flip') { board.flip(); return refresh(false); }
+    const n = k === 'first' ? 0 : k === 'prev' ? cur - 1 : k === 'next' ? cur + 1 : line.length;
+    if (n < 0 || n > line.length || n === cur) return;
+    if (k === 'first' || k === 'last') board._shown = false;
+    cur = n; refresh(k === 'next');
+  }
+  $('#anav').onclick = e => { const k = e.target.closest('button')?.dataset.k; if (k) nav(k); };
+  $('#amv').onclick = e => { const i = e.target.closest('button')?.dataset.i; if (i) { cur = +i; refresh(false); } };
+  bindNavKeys(nav);
+  $('#areset').onclick = () => { base = new Chess().fen(); line = []; cur = 0; board._shown = false; refresh(false); };
   $('#acopy').onclick = () => navigator.clipboard?.writeText(game.fen()).then(() => toast('انسخ FEN'), () => toast(game.fen(), 6000));
   $('#aeng').onclick = () => { engOn = !engOn; evalNow(); };
   $('#aload').onclick = () => {
     const t = $('#afen').value.trim(); if (!t) return;
-    try { const c = new Chess(); if (t.includes('/') && !t.includes('[') && !/\d\./.test(t)) c.load(t); else c.loadPgn(t); game = c; refresh(); }
-    catch { toast('الصيغة غير صحيحة'); }
+    try {
+      const c = new Chess();
+      if (t.includes('/') && !t.includes('[') && !/\d\./.test(t)) { c.load(t); base = c.fen(); line = []; cur = 0; }
+      else { c.loadPgn(t); base = new Chess().fen(); line = c.history(); cur = line.length; }
+      board._shown = false; refresh(false);
+    } catch { toast('الصيغة غير صحيحة'); }
   };
-  refresh();
+  refresh(false);
 }
 
 // ———————————————————— التضبيطات ————————————————————
@@ -800,7 +759,9 @@ function prefs(v) {
   <h1>التضبيطات</h1>
   <div class="prefs">
     <div class="card">
-      <h2>اللوحة</h2>
+      <h2>الشكل</h2>
+      <div class="field"><label>وضع الموقع</label><div class="filters" id="uiMode" style="margin:0">${[['dark', 'داكن'], ['light', 'فاتح']].map(([k, t]) => `<button type="button" class="chip" data-u="${k}" aria-pressed="${P.ui === k}">${t}</button>`).join('')}</div></div>
+      <h2 style="margin-top:24px">اللوحة</h2>
       <div class="swatches" id="sw">${Object.entries(THEMES).map(([k, t]) => `<button type="button" class="swatch" data-t="${k}" aria-pressed="${P.theme === k}" title="${t.ar}" aria-label="${t.ar}"><i style="background:${t.light}"></i><i style="background:${t.dark}"></i><i style="background:${t.dark}"></i><i style="background:${t.light}"></i></button>`).join('')}</div>
       ${select('anim', 'سرعة حركة القطع', [[0, 'بدون'], [120, 'سريعة'], [200, 'عادية'], [320, 'بطيئة']])}
       ${toggle('coords', 'إظهار الإحداثيات')}
@@ -825,6 +786,7 @@ function prefs(v) {
   b.setEvalBar({ cp: 35 });
   const save = () => { ls.set('prefs', P); soundPrefs(P); b.updatePrefs(P); };
   $$('#sw .swatch').forEach(s => (s.onclick = () => { P.theme = s.dataset.t; applyTheme(P.theme); $$('#sw .swatch').forEach(x => x.setAttribute('aria-pressed', x === s)); save(); }));
+  $$('#uiMode .chip').forEach(c => (c.onclick = () => { P.ui = c.dataset.u; document.documentElement.dataset.theme = P.ui; $$('#uiMode .chip').forEach(x => x.setAttribute('aria-pressed', x === c)); save(); }));
   $$('input.switch', v).forEach(c => (c.onchange = () => { P[c.dataset.k] = c.checked; save(); }));
   $$('select[data-k]', v).forEach(s => (s.onchange = () => { P[s.dataset.k] = +s.value; save(); }));
   $('#p_vol').oninput = e => { P.vol = +e.target.value; save(); };
