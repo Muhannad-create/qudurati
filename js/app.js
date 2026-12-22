@@ -11,6 +11,7 @@ import { openingLessons, repertoire } from './openings.js';
 import { explainMistake, punish } from './explain.js';
 import { initOpenings, openingsView, dueCount } from './repertoire.js';
 import { computeWhen } from './when.js';
+import { initLearn, learnView } from './learn.js';
 import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
 
 const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2, premove: true };
@@ -207,7 +208,7 @@ async function runQueue() {
 $('#jobstop').onclick = () => { S.stopJob = true; S.queue = []; batchEng?.stop(); };
 
 // ———————————————————— التنقل ————————————————————
-const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, bot: botView, puzzles: puzzlesView, openings: openingsView, analysis, prefs, account };
+const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, bot: botView, puzzles: puzzlesView, openings: openingsView, learn: learnView, analysis, prefs, account };
 function route() {
   if ($('#freshPill')) $('#freshPill').hidden = true;
   cleanup.forEach(f => { try { f(); } catch {} }); cleanup = [];
@@ -222,7 +223,7 @@ function route() {
 }
 const go = h => { if (location.hash === '#' + h) route(); else location.hash = h; };
 const CTX = { S, setPref: (k, v) => { S.prefs[k] = v; ls.set('prefs', S.prefs); }, lite, getLive, go, openGame: id => openGame(id), cleanup: f => cleanup.push(f), curTc, tcChips, bindTcChips };
-initTrain(CTX); initOpenings(CTX);
+initTrain(CTX); initOpenings(CTX); initLearn(CTX);
 
 // ———————————————————— عناصر مشتركة ————————————————————
 const RES_AR = { win: 'ف', loss: 'خ', draw: 'ت' };

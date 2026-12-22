@@ -394,7 +394,7 @@ export function botView(v) {
 }
 
 // ———————————————————— التكتيك من مبارياتي ————————————————————
-const THEMES = {
+export const THEMES = {
   all: 'كلها',
   fork: 'شوكة', pin: 'تثبيت', skewer: 'سيخ', discovered: 'هجوم مكشوف', hanging: 'قطعة معلّقة', 'trade-up': 'تبادل رابح',
   sacrifice: 'تضحية', quiet: 'نقلة هادية', material: 'كسب مادة', promotion: 'ترقية',
@@ -403,7 +403,7 @@ const THEMES = {
 };
 const TH_CACHE = ls.get('puzTh2', {});
 let thDirty = false;
-function puzzleList(tc) {
+export function puzzleList(tc) {
   const S = X.S, out = [];
   for (const g of S.games) {
     if (tc !== 'all' && g.tclass !== tc) continue;
