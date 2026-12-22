@@ -1,6 +1,6 @@
 // قدراتي — الملف الرئيسي: البيانات، التنقل، والصفحات
 import { Chess } from '../vendor/chess.js';
-import { $, $$, esc, fmt, fmt1, fmtDate, fmtClock, ls, idb, toast, pct } from './util.js';
+import { $, $$, esc, fmt, fmt1, fmtDate, fmtClock, ls, idb, toast, pct, logAct, dayKey } from './util.js';
 import { Board, THEMES, applyTheme, classIcon } from './board.js';
 import { play, moveSound, soundPrefs } from './sound.js';
 import { Engine, analyzeGame } from './engine.js';
@@ -10,6 +10,7 @@ import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
 import { openingLessons, repertoire } from './openings.js';
 import { explainMistake, punish } from './explain.js';
 import { initOpenings, openingsView, dueCount } from './repertoire.js';
+import { computeWhen } from './when.js';
 import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
 
 const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
@@ -593,7 +594,7 @@ function reviewView(v) {
     }
     if (good) {
       tr.shown = true; if (tr.tries === 0) tr.solved++;
-      const k = ls.get('kmSolved', {}); k[g.id + ':' + m.ply] = 1; ls.set('kmSolved', k);
+      const k = ls.get('kmSolved', {}); if (!k[g.id + ':' + m.ply]) logAct('km'); k[g.id + ':' + m.ply] = 1; ls.set('kmSolved', k);
       play('correct');
       const top = uci === m.bestUci;
       board.setIcon({ sq: mv.to, cls: top ? 'best' : 'excellent' });
@@ -647,6 +648,35 @@ function reviewView(v) {
 }
 
 // ———————————————————— القوة والضعف ————————————————————
+// ———— متى تغلط؟ (رابيد بس) ————
+let WHEN = null;
+function whenData() {
+  const gs = S.games.filter(g => g.tclass === 'rapid');
+  const sig = gs.length + ':' + Object.keys(S.analyses).length;
+  if (WHEN?.sig !== sig) WHEN = { sig, d: computeWhen(gs, g => (S.analyses[g.id] && lite(g.id) ? S.analyses[g.id].lite : null)) };
+  return WHEN.d;
+}
+function whenCard() {
+  const W = whenData(); if (W.n < 20) return '';
+  const panel = (title, sub, arr, val, fmtV, small, tip) => {
+    const vals = arr.map(val).filter(x => x != null), mx = Math.max(...vals, 1);
+    return `<div><h3 style="margin:0 0 2px">${title}</h3><p class="small mute" style="margin:0 0 10px">${sub}</p><div class="bars">${arr.map(b => { const x = val(b); return `<div class="bar${small(b) ? ' thin' : ''}" title="${esc(tip(b))}"><span>${/^[0-9]/.test(b.label) ? `<bdi dir="ltr">${esc(b.label)}</bdi>` : esc(b.label)}</span><div class="meter"><i style="width:${x == null ? 0 : (x / mx) * 100}%"></i></div><span class="v">${x == null ? '—' : fmtV(x)}</span></div>`; }).join('')}</div></div>`;
+  };
+  const errTip = b => `${b.moves} نقلة، ${b.errs} غلطة`;
+  const gTip = b => `${b.games} مباراة · دقة ${b.a != null ? fmt1(b.a) : '—'}`;
+  return `<section class="sec card">
+    <h2>متى تغلط؟ <span class="small mute">(رابيد · ${W.n} مباراة محللة)</span></h2>
+    ${W.tips.length ? `<ul class="sw weak" style="margin-bottom:18px">${W.tips.map(t => `<li><span>${esc(t.text)}</span></li>`).join('')}</ul>` : ''}
+    <div class="grid g2 when">
+      ${panel('حسب رقم النقلة', 'أخطاء (خطأ، فادح، فرصة ضائعة) كل ١٠٠ نقلة', W.byMove, b => b.rate, x => x.toFixed(1), b => b.moves < 80, errTip)}
+      ${panel('حسب الوقت اللي باقي لك', 'أخطاء كل ١٠٠ نقلة', W.byClock, b => b.rate, x => x.toFixed(1), b => b.moves < 80, errTip)}
+      ${panel('حسب وقت اليوم', 'نتيجتك % (بتوقيت جهازك)', W.byHour, b => b.s, x => fmt(x) + '%', b => b.games < 15, gTip)}
+      ${panel('حسب ترتيب المباراة في الجلسة', 'نتيجتك % (جلسة = مباريات ورا بعض بفرق أقل من ٤٥ دقيقة)', W.bySess, b => b.s, x => fmt(x) + '%', b => b.games < 15, gTip)}
+    </div>
+    <p class="small mute" style="margin:12px 0 0">الصفوف الباهتة عينتها صغيرة، لا تعتمد عليها. مرّر على أي صف عشان تشوف العدد.</p>
+  </section>`;
+}
+
 function insightsView(v) {
   if (needData(v)) return;
   const I = insights(), E = I.engine, T = I.time;
@@ -701,6 +731,7 @@ function insightsView(v) {
     <div class="card"><h2>حسب وقت اليوم</h2>${bars(I.hours.filter(h => h.n).map(h => ({ label: `${h.name} <span class="mute small">(${h.n})</span>`, value: h.s, text: fmt(h.s) + '%' })))}
       ${I.tilt?.after.n ? `<p class="small mute" style="margin-top:12px">بعد خسارة مباشرة: ${fmt(I.tilt.after.s)}% (${I.tilt.after.n} مباراة)</p>` : ''}</div>
   </section>
+  ${whenCard()}
   <p class="small mute sec">النسبة = (فوز + نص التعادل) ÷ عدد المباريات. الدقة محسوبة بطريقتنا من تقييم Stockfish، فممكن تختلف شوي عن رقم chess.com.</p>`;
   bindTcChips(v);
 }
@@ -709,8 +740,8 @@ function insightsView(v) {
 function weekKey() { const d = new Date(); const day = (d.getDay() + 1) % 7; d.setDate(d.getDate() - day); return `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`; }
 function plan(v) {
   if (needData(v)) return;
-  if (S.myPlan && location.hash !== '#plan-auto') return myPlan(v);
-  autoPlan(v);
+  if (S.myPlan && location.hash !== '#plan-auto') myPlan(v); else autoPlan(v);
+  bindWeekCard(v);
 }
 
 // قياس الأهداف على المباريات من بداية الخطة
@@ -746,6 +777,72 @@ function lessonCard(l, i) {
     <button type="button" class="ghost sm" data-train="${i}" style="margin-top:10px">تدرّب عليها</button></div>`;
 }
 
+// ———— خطة هالأسبوع: تنبني وتتحدث بروحها من نشاطك وبياناتك ————
+const monday = (off = 0) => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7) + off * 7); return d; };
+function weekStats(from, to) {
+  const gs = S.games.filter(g => g.tclass === 'rapid' && g.end >= from && g.end < to);
+  const sc = gs.length ? gs.reduce((s, g) => s + (g.res === 'win' ? 1 : g.res === 'draw' ? 0.5 : 0), 0) / gs.length * 100 : null;
+  const accs = gs.map(g => (S.analyses[g.id] ? lite(g.id)?.sum?.[g.color]?.acc : null)).filter(x => x != null);
+  const elo = [...gs].sort((a, b) => a.end - b.end).at(-1)?.myElo ?? null;
+  return { gs, n: gs.length, sc, acc: accs.length ? accs.reduce((a, b) => a + b, 0) / accs.length : null, elo };
+}
+function weekCard() {
+  if (!S.games.length) return '';
+  const start = monday().getTime(), end = start + 7 * 864e5, prev = monday(-1).getTime();
+  const A = ls.get('act', {});
+  const days = Object.entries(A).filter(([k]) => { const t = new Date(k + 'T00:00').getTime(); return t >= start && t < end; }).map(([, v]) => v);
+  const sum = k => days.reduce((s, d) => s + (d[k] || 0), 0);
+  const srsDays = days.filter(d => d.srs).length;
+  const Wd = ls.get('wood', null);
+  const wk = monday().toISOString().slice(0, 10);
+  const cycles = Wd && Wd.wk === wk ? Wd.cycles.length : 0;
+  const cur = weekStats(start, end), last = weekStats(prev, start);
+  let due = 0; try { due = dueCount(); } catch {}
+  const R = ls.get('puzR', { r: 1000, n: 0 });
+  const prog = ls.get('puz', {});
+  const solvedAll = Object.values(prog).filter(p => p.done), firstRate = solvedAll.length >= 10 ? solvedAll.filter(p => p.first).length / solvedAll.length : null;
+  const W = whenData();
+  const lastLoss = S.games.find(g => g.tclass === 'rapid' && g.res === 'loss' && S.analyses[g.id]);
+  // الأهداف تتعدل حسب مستواك
+  const T = [
+    { t: 'العب مباريات رابيد', v: cur.n, n: 10, href: null, sub: 'رابيد بس (١٠ دقايق وفوق). البليتز والبوليت ما يطورون نفس الشي.' },
+    { t: 'تدريب الافتتاح', v: srsDays, n: due > 25 ? 6 : 5, unit: 'أيام', href: '#openings', sub: due ? `عليك ${due} بطاقة اليوم.` : 'خلصت بطاقات اليوم.' },
+    { t: 'دورات وودبيكر', v: cycles, n: 3, href: '#puzzles', mode: 'wood', sub: 'نفس الـ٢٠ لغز، كل دورة أسرع.' },
+    { t: 'ألغاز من مبارياتك', v: sum('puz'), n: firstRate != null && firstRate < 0.5 ? 40 : 30, href: '#puzzles', mode: 'rated', sub: `تقييمك ${R.r}${firstRate != null ? ` · تحل ${Math.round(firstRate * 100)}% من أول مرة` : ''}.` },
+    { t: 'لحظات حاسمة جرّبتها', v: sum('km'), n: 10, href: lastLoss ? '#review' : null, gid: lastLoss?.id, sub: lastLoss ? `ابدأ من آخر خسارة: ضد ${lastLoss.opp}.` : '' },
+    { t: 'مباريات ضد البوت', v: sum('bot'), n: 2, href: '#bot', sub: 'اختار «افتتاحيات تتعبني» أو «حوّل الفوز».' },
+  ];
+  const doneN = T.filter(x => x.v >= x.n).length;
+  // تركيز الأسبوع من «متى تغلط؟»
+  const FOCUS = {
+    move: t => `في النقلات ${t.b.label} أخطاءك أكثر شي. قبل كل نقلة هناك اسأل نفسك: وش يهاجم الخصم؟ وش القطعة اللي ما عليها حماية؟`,
+    hour: t => `${t.text} حاول تلعب الرابيد في أحسن أوقاتك، وخل ${t.b.label} للألغاز.`,
+    clock: t => `${t.text} وزّع وقتك: لا تصرف أكثر من نص الوقت قبل النقلة ٢٠.`,
+    sess: t => `${t.text} وقف بعد مباراتين ورا بعض، خصوصاً بعد خسارة.`,
+  };
+  const focus = W.tips.slice(0, 2).map(t => FOCUS[t.k](t));
+  return `<section class="card sec weekplan">
+    <div class="spread"><h2 style="margin:0">خطة هالأسبوع <span class="small mute">${fmtDate(start)} – ${fmtDate(end - 1)}</span></h2><span class="big">${doneN}<small>/${T.length}</small></span></div>
+    <p class="small mute" style="margin:4px 0 14px">تنبني وتتحدث بروحها من مبارياتك وتدريبك. ما تحتاج تعلّم شي.</p>
+    <div class="grid g2" style="gap:10px">${T.map((x, i) => `<a class="wtask${x.v >= x.n ? ' done' : ''}" ${x.href ? `href="${x.href}"` : ''} data-i="${i}">
+      <span class="wt"><b>${esc(x.t)}</b><span class="num">${Math.min(x.v, x.n)}/${x.n}${x.unit ? ' ' + x.unit : ''}</span></span>
+      <span class="meter"><i style="width:${pct(Math.min(x.v, x.n), x.n)}%"></i></span>
+      <span class="small mute">${esc(x.sub || '')}</span></a>`).join('')}</div>
+    ${focus.length ? `<h3 style="margin:18px 0 6px">ركّز هالأسبوع على</h3><ul class="sw weak">${focus.map(f => `<li><span>${esc(f)}</span></li>`).join('')}</ul>` : ''}
+    <h3 style="margin:18px 0 8px">هالأسبوع مقارنة بالأسبوع اللي طاف</h3>
+    <div class="wcmp">
+      ${[['مباريات رابيد', cur.n, last.n, x => fmt(x), ''], ['نتيجتك', cur.sc, last.sc, x => fmt(x), '%'], ['دقتك', cur.acc, last.acc, fmt1, ''], ['تقييمك', cur.elo, last.elo, x => fmt(x), '']].map(([l, a, b, f, suf]) => `<div><span class="small mute">${l}</span><b>${a == null ? '—' : f(a) + suf}</b><span class="small">${b == null ? 'الأسبوع اللي طاف: —' : `الأسبوع اللي طاف: ${f(b)}${suf}`}${a != null && b != null && a !== b ? ` <bdi dir="ltr" class="${a > b ? 'win' : 'loss'}">${a > b ? '+' : ''}${f(a - b)}</bdi>` : ''}</span></div>`).join('')}
+    </div>
+  </section>`;
+}
+function bindWeekCard(v) {
+  $$('.wtask[data-i]', v).forEach(a => (a.onclick = e => {
+    const i = +a.dataset.i;
+    if (i === 2) ls.set('puzMode', 'wood'); if (i === 3) ls.set('puzMode', 'rated');
+    if (i === 4) { const g = S.games.find(g => g.tclass === 'rapid' && g.res === 'loss' && S.analyses[g.id]); if (g) { e.preventDefault(); openGame(g.id); } }
+  }));
+}
+
 function myPlan(v) {
   const P = S.myPlan;
   const rapidGames = S.games.filter(g => g.tclass === 'rapid');
@@ -768,6 +865,7 @@ function myPlan(v) {
   };
   v.innerHTML = `
   <h1>خطة التطوير</h1>
+  ${weekCard()}
   <section class="hero" style="grid-template-columns:minmax(0,1fr)">
     <div>
       <p class="mute">${esc(P.title)} · ${P.weeks} أسابيع من ${esc(P.start)}</p>
@@ -841,6 +939,7 @@ function autoPlan(v) {
   const total = P.week.reduce((s, d) => s + d.items.length, 0), ticked = Object.values(done).filter(Boolean).length;
   v.innerHTML = `
   <h1>خطة التطوير</h1>
+  ${weekCard()}
   <div class="card grid g2" style="align-items:center">
     <div>
       <div class="row">

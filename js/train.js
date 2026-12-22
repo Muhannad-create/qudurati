@@ -1,12 +1,13 @@
 // التدريب: اللعب ضد البوت (من نقاط ضعفي) والتكتيك من مبارياتي
 import { Chess } from '../vendor/chess.js';
-import { $, $$, esc, ls, pct, toast } from './util.js';
+import { $, $$, esc, ls, pct, toast, logAct } from './util.js';
 import { Board, classIcon } from './board.js';
 import { play, moveSound } from './sound.js';
 import { CLASSES, moverPct, fenKey, pvToSan, evalText } from './review.js';
 import { getBook } from './data.js';
 import { openingLessons } from './openings.js';
 import { detectThemes, puzzleRating, updateRating } from './tactics.js';
+import { humanMove } from './repertoire.js';
 
 let X = null; // السياق من app.js: { S, lite, getLive, go, openGame, cleanup, curTc, tcChips, bindTcChips }
 export const initTrain = ctx => { X = ctx; };
@@ -150,7 +151,7 @@ export function botView(v) {
     $('#bside').innerHTML = `
       <div class="card">
         <h1 class="ptitle">العب ضد البوت</h1>
-        <p class="mute small">تدرّب على نقاط ضعفك. المدرب يقيّم كل نقلة تلعبها، وتقدر ترجع النقلة وتطلب تلميح.</p>
+        <p class="mute small">تدرّب على نقاط ضعفك. المدرب يقيّم كل نقلة تلعبها، وتقدر ترجع النقلة وتطلب تلميح. البوت يلعب مثل البشر: في الافتتاح يلعب نفس النقلات اللي لعبوها خصومك الحقيقيين ضدك، ويرد الأكل بسرعة، ويفكر أطول لما الموقف صعب.</p>
         <h3>المستوى</h3>
         <div class="bots">${BOTS.map(x => `<button type="button" class="botpick" data-b="${x.id}" aria-pressed="${x.id === b.id}">${botAvatar(x)}<span><b>${esc(x.name)}</b><small>${x.elo >= 3000 ? 'Stockfish' : x.elo}</small></span></button>`).join('')}</div>
         <p class="small mute" style="margin-top:8px">سجلك ضد «${esc(b.name)}»: <b class="win">${rec.w} فوز</b> · ${rec.d} تعادل · <b class="loss">${rec.l} خسارة</b></p>
@@ -276,23 +277,52 @@ export function botView(v) {
     const r = await getEng().analyze(fen, { depth: b.depth, multipv: b.temp ? 5 : 1, maxTime: 3000 });
     if (gen !== G) return;
     const lines = r.lines.filter(l => l.pv?.length);
-    let pick = 0;
-    if (b.temp && lines.length > 1) {
-      const sc = lines.map(l => moverPct(l, G.chess.turn()));
-      if (Math.random() < b.blunder) pick = 1 + Math.floor(Math.random() * (lines.length - 1));
-      else {
-        const w = sc.map(s => Math.exp(-(sc[0] - s) / b.temp)); let x = Math.random() * w.reduce((a, c) => a + c, 0);
-        pick = w.findIndex(v => (x -= v) <= 0); if (pick < 0) pick = 0;
-      }
-      G.botLoss = sc[0] - sc[pick];
-    } else G.botLoss = 0;
-    const u = lines[pick]?.pv[0] || r.best;
-    await sleep(Math.max(0, 350 + Math.random() * 500 - (Date.now() - t0)));
+    const turn = G.chess.turn();
+    const sc = lines.map(l => moverPct(l, turn));
+    let pick = 0, u = null, think;
+    // ١) الافتتاح: البوت يلعب اللي لعبوه خصومك الحقيقيين ضدك في نفس الموقف
+    const ply = G.sans.length;
+    const H = b.temp && ply < 20 ? humanMove(fen, G.me) : null;
+    if (H) {
+      const li = lines.findIndex(l => l.pv[0] === H.uci);
+      const loss = li >= 0 ? sc[0] - sc[li] : 99;
+      // البوتات الضعيفة تلعب أي شي لعبه البشر، القوية بس إذا النقلة معقولة
+      if (b.elo <= 1100 || loss <= b.temp * 2) { u = H.uci; G.botLoss = li >= 0 ? loss : 0; G.human = H; think = 300 + Math.random() * 700; }
+    }
+    if (!u) {
+      G.human = null;
+      if (b.temp && lines.length > 1) {
+        // ٢) نقلات «طبيعية»: البشر يردون الأكل، ويحبون الكش والأكل
+        const last = ply ? G.chess.history({ verbose: true }).at(-1) : null;
+        const nat = lines.map(l => {
+          const c = new Chess(fen); let m; try { m = c.move({ from: l.pv[0].slice(0, 2), to: l.pv[0].slice(2, 4), promotion: l.pv[0][4] }); } catch { return 0; }
+          let bonus = 0;
+          if (last?.captured && m.to === last.to) bonus += 4;
+          else if (m.captured) bonus += 1.5;
+          if (c.inCheck()) bonus += 1;
+          return b.elo <= 1300 ? bonus : bonus / 2;
+        });
+        if (Math.random() < b.blunder) pick = 1 + Math.floor(Math.random() * (lines.length - 1));
+        else {
+          const w = sc.map((s, i) => Math.exp(-(sc[0] - s - nat[i]) / b.temp)); let x = Math.random() * w.reduce((a, c) => a + c, 0);
+          pick = w.findIndex(v => (x -= v) <= 0); if (pick < 0) pick = 0;
+        }
+        G.botLoss = sc[0] - sc[pick];
+      } else G.botLoss = 0;
+      u = lines[pick]?.pv[0] || r.best;
+      // ٣) وقت التفكير: الرد على الأكل سريع، والمواقف اللي فيها خيارات متقاربة تاخذ وقت أطول
+      const close = sc.length > 1 && sc[0] - sc[1] < 5;
+      const recapture = (() => { const last = ply ? G.chess.history({ verbose: true }).at(-1) : null; return last?.captured && u.slice(2, 4) === last.to; })();
+      think = recapture ? 300 + Math.random() * 400 : (close ? 1200 : 600) + Math.random() * (ply < 16 ? 900 : 2200);
+      if (!b.temp) think = 400 + Math.random() * 400;
+    }
+    await sleep(Math.max(0, think - (Date.now() - t0)));
     if (gen !== G || !u || G.over) return;
     $('#pTop').classList.remove('thinking');
     const mv = G.chess.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] });
     G.sans.push(mv.san); G.cls.push(null);
     if (G.view == null) { showCurrent(); moveSound(mv, G.chess); }
+    { const c = $('#coach'); if (c) { c.querySelector('.hnote')?.remove(); if (G.human) (c.querySelector(':scope > div') || c).insertAdjacentHTML('beforeend', `<p class="small mute hnote" style="margin:6px 0 0;width:100%">البوت لعب <bdi dir="ltr">${esc(mv.san)}</bdi>: نفس اللي لعبوه ضدك ${G.human.n} من ${G.human.of} خصوم في هالموقف.</p>`); } }
     drawMoves();
     if (!checkEnd()) preAnalyze();
   }
@@ -306,6 +336,7 @@ export function botView(v) {
   }
 
   function finish(res, why) {
+    if (!G.over) logAct('bot');
     G.over = true; $('#pTop').classList.remove('thinking');
     showCurrent({ interactive: false });
     setTimeout(() => play('end'), 300);
@@ -640,7 +671,7 @@ export function puzzlesView(v) {
     setTimeout(() => play('correct'), 80);
     const first = tries === 0 && !prog[P.id]?.seen;
     prog[P.id] = { ...(prog[P.id] || {}), done: true, first, tries: tries + 1 }; ls.set('puz', prog);
-    rate(first); woodRecord(first);
+    rate(first); woodRecord(first); logAct('puz');
     $('#pcoach').innerHTML = `${classIcon('best')}<div><b style="color:#81b64c">صح! خلصت اللغز</b><span class="mute">${first ? 'من أول محاولة 👏' : `بعد ${tries + 1} محاولات.`} استخدم الأسهم عشان تراجع النقلات.</span>${themeTags()}</div>`;
     render(); counter(); drawStats();
   }

@@ -299,3 +299,17 @@ cg-board square.check{background:radial-gradient(ellipse at center,#ff0000 0%,#e
 .prate .big{font-size:30px;font-weight:800;line-height:1.1}
 .prate .big small{font-size:15px;margin-inline-start:6px}
 .spark{width:45%;max-width:220px;height:40px}
+.bar.thin{opacity:.45}
+.when{gap:28px}
+.weekplan .big{font-size:30px;font-weight:800}
+.weekplan .big small{font-size:15px;opacity:.6}
+.wtask{display:flex;flex-direction:column;gap:6px;padding:12px;border-radius:8px;background:var(--panel2);color:inherit;text-decoration:none}
+a.wtask[href]:hover{background:var(--btn2)}
+.wtask .wt{display:flex;justify-content:space-between;gap:8px}
+.wtask.done{outline:1px solid var(--acc)}
+.wtask.done b::after{content:" ✓";color:var(--acc)}
+.wtask .meter{width:100%}
+.wcmp{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+.wcmp>div{background:var(--panel2);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:2px}
+.wcmp b{font-size:22px}
+@media (max-width:899px){.wcmp{grid-template-columns:repeat(2,1fr)}}

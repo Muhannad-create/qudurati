@@ -1,6 +1,6 @@
 // المرحلة 2: شجرة افتتاحياتي (رابيد بس) + بطاقات تكرار متباعد
 import { Chess } from '../vendor/chess.js';
-import { $, $$, esc, ls, pct, toast, fmtDate } from './util.js';
+import { $, $$, esc, ls, pct, toast, fmtDate, logAct } from './util.js';
 import { Board, classIcon } from './board.js';
 import { play, moveSound } from './sound.js';
 import { CLASSES, moverPct, fenKey, pvToSan } from './review.js';
@@ -341,7 +341,7 @@ function trainView(T) {
   }
   let graded = false;
   function grade(ok) {
-    if (graded) return; graded = true;
+    if (graded) return; graded = true; logAct('srs');
     const s = st[C.key] || { box: 0, ok: 0, bad: 0 };
     const wasNew = !st[C.key];
     if (ok) { s.box = Math.min(BOXES.length - 1, s.box + 1); s.ok++; firstOk++; }
@@ -383,4 +383,18 @@ function trainView(T) {
   const key = e => { if (e.key === 'Enter' && state === 'answered') next(); };
   addEventListener('keydown', key); X.cleanup(() => removeEventListener('keydown', key));
   load();
+}
+
+// نقلة «بشرية» للبوت: وش لعبوا خصومك الحقيقيين (رابيد) في نفس الموقف ضدك
+// userColor: لونك أنت. يرجع { san, n, of } أو null
+export function humanMove(fen, userColor) {
+  if (!X || !X.S.games.length) return null;
+  const node = build().trees[userColor]?.get(fenKey(fen));
+  if (!node) return null;
+  const opp = Object.values(node.moves).filter(m => !m.mine);
+  const tot = opp.reduce((s, m) => s + m.n, 0);
+  if (!tot) return null;
+  let x = Math.random() * tot;
+  for (const m of opp) if ((x -= m.n) <= 0) return { san: m.san, uci: m.uci, n: m.n, of: tot };
+  return null;
 }

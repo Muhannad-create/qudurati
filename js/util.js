@@ -78,3 +78,12 @@ export function toast(msg, ms = 2600) {
 }
 
 export const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// سجل النشاط اليومي (للخطة الأسبوعية): logAct('puz') ...
+export const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+export function logAct(kind, n = 1) {
+  const A = ls.get('act', {}), k = dayKey();
+  (A[k] ||= {})[kind] = (A[k][kind] || 0) + n;
+  const keys = Object.keys(A).sort(); while (keys.length > 70) delete A[keys.shift()];
+  ls.set('act', A);
+}
