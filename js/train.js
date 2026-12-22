@@ -6,6 +6,7 @@ import { play, moveSound } from './sound.js';
 import { CLASSES, moverPct, fenKey, pvToSan, evalText } from './review.js';
 import { getBook } from './data.js';
 import { openingLessons } from './openings.js';
+import { detectThemes, puzzleRating, updateRating } from './tactics.js';
 
 let X = null; // السياق من app.js: { S, lite, getLive, go, openGame, cleanup, curTc, tcChips, bindTcChips }
 export const initTrain = ctx => { X = ctx; };
@@ -352,12 +353,13 @@ export function botView(v) {
 // ———————————————————— التكتيك من مبارياتي ————————————————————
 const THEMES = {
   all: 'كلها',
-  miss: 'فرص ضيعتها',
-  material: 'كسب مادة',
-  mate: 'كش مات',
-  defend: 'انتبه للتهديد',
-  opening: 'الافتتاح',
+  fork: 'شوكة', pin: 'تثبيت', skewer: 'سيخ', discovered: 'هجوم مكشوف', hanging: 'قطعة معلّقة', 'trade-up': 'تبادل رابح',
+  sacrifice: 'تضحية', quiet: 'نقلة هادية', material: 'كسب مادة', promotion: 'ترقية',
+  mate1: 'مات في ١', mate2: 'مات في ٢', mate3: 'مات في ٣+', backrank: 'مات الصف الأخير', smothered: 'مات مخنوق',
+  defend: 'دفاع', miss: 'فرص ضيعتها', endgame: 'نهاية اللعب', opening: 'الافتتاح',
 };
+const TH_CACHE = ls.get('puzTh2', {});
+let thDirty = false;
 function puzzleList(tc) {
   const S = X.S, out = [];
   for (const g of S.games) {
@@ -371,32 +373,71 @@ function puzzleList(tc) {
       const alt = a?.[1]; const second = alt && alt[3] ? alt[3].split(' ')[0] : null;
       const secondOk = second && Math.abs(moverPct({ cp: alt[0] ?? undefined, mate: alt[1] ?? undefined }, color) - m.e) <= 3;
       const pv = top?.[3] ? top[3].split(' ') : [m.b];
-      const th = [];
-      if (m.c === 'miss') th.push('miss');
+      const id = g.id + ':' + m.p;
       const mateFor = top && top[1] != null && ((top[1] > 0) === (color === 'w'));
-      if (mateFor) th.push('mate');
-      else {
-        try {
-          const c = new Chess(m.f); const m0 = matFor(c, color); let best = -99;
-          pv.slice(0, 4).forEach((u, i) => { c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); if (i % 2 === 1) best = Math.max(best, matFor(c, color) - m0); });
-          if (best >= 2) th.push('material');
-        } catch {}
+      let th = TH_CACHE[id];
+      if (!th) {
+        th = []; try { th = detectThemes(m.f, pv, color, top); } catch {}
+        if (m.c === 'miss') th.push('miss');
+        if (m.c !== 'miss' && m.e < 70 && !mateFor) th.push('defend');
+        if (m.p < 20) th.push('opening');
+        TH_CACHE[id] = th; thDirty = true;
       }
-      if (m.c !== 'miss' && m.e < 70 && !mateFor) th.push('defend');
-      if (m.p < 20) th.push('opening');
-      out.push({ id: g.id + ':' + m.p, gid: g.id, ply: m.p, fen: m.f, best: m.b, alt: secondOk ? second : null, pv, played: m.s, cls: m.c, color, opp: g.opp, th, tclass: g.tclass });
+      const P = { id, gid: g.id, ply: m.p, fen: m.f, best: m.b, alt: secondOk ? second : null, pv, played: m.s, cls: m.c, color, opp: g.opp, th, tclass: g.tclass, len: mateFor ? Math.abs(top[1]) : 1 };
+      P.rating = puzzleRating(P);
+      out.push(P);
     }
   }
+  if (thDirty) { ls.set('puzTh2', TH_CACHE); thDirty = false; }
   return out;
 }
+
+// ———— تقييم الألغاز ووودبيكر ————
+const getR = () => ls.get('puzR', { r: 1000, n: 0, hist: [] });
+const weekKey = () => { const d = new Date(); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.toISOString().slice(0, 10); };
+const WOOD_N = 20;
+function woodSet(all, prog) {
+  let W = ls.get('wood', null);
+  const byId = new Map(all.map(p => [p.id, p]));
+  if (W && W.wk === weekKey() && W.ids.every(id => byId.has(id))) return W;
+  const R = getR().r;
+  // نسبة الحل من أول مرة لكل موضوع: نركز على الأضعف
+  const rate = {};
+  for (const p of all) if (prog[p.id]?.done || prog[p.id]?.seen) for (const t of p.th) { const x = (rate[t] ||= { n: 0, ok: 0 }); x.n++; if (prog[p.id].first) x.ok++; }
+  const weak = Object.entries(rate).filter(([t, x]) => x.n >= 3 && !['opening', 'endgame', 'miss', 'defend'].includes(t)).sort((a, b) => a[1].ok / a[1].n - b[1].ok / b[1].n).slice(0, 2).map(([t]) => t);
+  const failed = all.filter(p => (prog[p.id]?.seen || prog[p.id]?.done) && !prog[p.id]?.first);
+  const fresh = all.filter(p => !prog[p.id]).sort((a, b) => Math.abs(a.rating - R) - Math.abs(b.rating - R));
+  const pick = [];
+  const add = p => { if (p && pick.length < WOOD_N && !pick.includes(p)) pick.push(p); };
+  failed.slice(0, 8).forEach(add);
+  fresh.filter(p => p.th.some(t => weak.includes(t))).slice(0, 6).forEach(add);
+  fresh.filter(p => !p.th.includes('quiet') || p.th.length > 2).forEach(add);
+  all.forEach(add);
+  // ترتيب ثابت بس مخلوط
+  const h = s => { let x = 0; for (const ch of s) x = (x * 33 + ch.charCodeAt(0)) | 0; return x; };
+  pick.sort((a, b) => h(a.id + weekKey()) - h(b.id + weekKey()));
+  W = { wk: weekKey(), ids: pick.map(p => p.id), weak, cycles: [], cur: { i: 0, res: {}, t0: null } };
+  ls.set('wood', W);
+  return W;
+}
+const mmss = ms => { const s = Math.round(ms / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+const spark = (h, w = 220, hh = 40) => {
+  if (!h || h.length < 2) return '';
+  const lo = Math.min(...h) - 10, hi = Math.max(...h) + 10;
+  const pts = h.map((v, i) => `${((i / (h.length - 1)) * w).toFixed(1)},${(hh - ((v - lo) / (hi - lo)) * hh).toFixed(1)}`).join(' ');
+  return `<svg viewBox="0 0 ${w} ${hh}" class="spark" preserveAspectRatio="none"><polyline points="${pts}" fill="none" stroke="#81b64c" stroke-width="2"/></svg>`;
+};
 
 export function puzzlesView(v) {
   const S = X.S;
   const tc = X.curTc();
   const all = puzzleList(tc);
-  const theme = ls.get('puzTheme', 'all');
-  const list = theme === 'all' ? all : all.filter(p => p.th.includes(theme));
+  let theme = ls.get('puzTheme', 'all'); if (!THEMES[theme]) theme = 'all';
+  const mode = ls.get('puzMode', 'rated');
   const prog = ls.get('puz', {});
+  let W = mode === 'wood' && all.length ? woodSet(all, prog) : null;
+  const byId = new Map(all.map(p => [p.id, p]));
+  const list = mode === 'theme' ? (theme === 'all' ? all : all.filter(p => p.th.includes(theme))) : mode === 'wood' ? W.ids.map(id => byId.get(id)) : all;
   if (!all.length) { v.innerHTML = `<div class="empty card"><h2>ما في ألغاز للحين</h2><p>الألغاز تنصنع من أخطائك في المباريات المحللة. حلّل كم مباراة وارجع.</p><a class="btn" href="#home">حلّل مبارياتي</a></div>`; return; }
   const stat = th => { const ps = (th === 'all' ? all : all.filter(p => p.th.includes(th))).filter(p => prog[p.id]?.done); return { n: ps.length, first: ps.filter(p => prog[p.id].first).length }; };
   v.innerHTML = `
@@ -409,10 +450,17 @@ export function puzzlesView(v) {
       <div class="card">
         <h1 class="ptitle">تكتيك من مبارياتي</h1>
         <p class="mute small">مواقف حقيقية من مبارياتك ${tc === 'all' ? '' : '(' + ({ rapid: 'رابيد', blitz: 'بليتز', bullet: 'بوليت' }[tc] || '') + ') '}غلطت فيها أو ضيعت فيها فرصة. بعض الألغاز أكثر من نقلة: كمّل لين المدرب يقول خلصت.</p>
+        <div class="chips" id="pmode" style="margin-bottom:10px">
+          <button type="button" class="chip" data-m="rated" aria-pressed="${mode === 'rated'}">بالتقييم</button>
+          <button type="button" class="chip" data-m="theme" aria-pressed="${mode === 'theme'}">بالموضوع</button>
+          <button type="button" class="chip" data-m="wood" aria-pressed="${mode === 'wood'}">وودبيكر الأسبوع</button>
+        </div>
         ${X.tcChips()}
-        <div class="filters" id="th">${Object.entries(THEMES).map(([k, t]) => { const n = k === 'all' ? all.length : all.filter(p => p.th.includes(k)).length; return n ? `<button type="button" class="chip" data-th="${k}" aria-pressed="${k === theme}">${t} <span class="cnt">${n}</span></button>` : ''; }).join('')}</div>
+        <div class="filters" id="th" ${mode === 'theme' ? '' : 'hidden'}>${Object.entries(THEMES).map(([k, t]) => { const n = k === 'all' ? all.length : all.filter(p => p.th.includes(k)).length; return n ? `<button type="button" class="chip" data-th="${k}" aria-pressed="${k === theme}">${t} <span class="cnt">${n}</span></button>` : ''; }).join('')}</div>
         <div class="meter"><i id="pm"></i></div><p class="small mute" id="pc" style="margin:6px 0 0"></p>
       </div>
+      <div class="card prate" id="prate"></div>
+      ${mode === 'wood' ? '<div class="card" id="wood"></div>' : ''}
       <div class="coach" id="pcoach"></div>
       <div class="row btnrow"><button type="button" class="ghost" id="hint">تلميح</button><button type="button" class="ghost" id="sol">الحل</button><button type="button" class="ghost" id="retry">أعد اللغز</button></div>
       <div class="row btnrow"><button type="button" class="ghost" id="prevP">اللغز السابق</button><button type="button" id="next">اللغز التالي</button></div>
@@ -421,6 +469,67 @@ export function puzzlesView(v) {
     </div>
   </div>`;
   X.bindTcChips(v);
+  $$('#pmode .chip').forEach(c => (c.onclick = () => { ls.set('puzMode', c.dataset.m); X.go('puzzles'); }));
+  const themeTags = () => `<div style="margin-top:6px">${P.th.filter(t => THEMES[t] && !['opening', 'miss', 'defend'].includes(t)).map(t => `<span class="tag">${THEMES[t]}</span>`).join('')}</div>`;
+  function drawRating(d) {
+    const R = getR();
+    $('#prate').innerHTML = `<div class="spread"><div><span class="small mute">تقييمك في الألغاز</span><div class="big">${R.r}${d ? ` <small class="${d > 0 ? 'win' : 'loss'}">${d > 0 ? '+' : ''}${d}</small>` : ''}</div><span class="small mute">${R.n ? `${R.n} لغز محسوب` : 'يتحسب من أول محاولة في كل لغز'}</span></div>${spark(R.hist)}</div>`;
+  }
+  function rate(ok) {
+    if (!P || prog[P.id]?.r) return;
+    const R = updateRating(getR(), P.rating, ok);
+    ls.set('puzR', R);
+    prog[P.id] = { ...(prog[P.id] || {}), r: true }; ls.set('puz', prog);
+    drawRating(R.d);
+  }
+  function woodRecord(ok) {
+    if (mode !== 'wood' || !P) return;
+    if (W.cur.res[P.id] === undefined) { W.cur.res[P.id] = ok; ls.set('wood', W); }
+    drawWood();
+  }
+  let woodTimer = null;
+  function drawWood() {
+    if (mode !== 'wood') return;
+    const c = W.cur, done = Object.keys(c.res).length, ok = Object.values(c.res).filter(Boolean).length;
+    const el = $('#wood'); if (!el) return;
+    el.innerHTML = `<h3 style="margin:0 0 6px">وودبيكر: نفس الـ${W.ids.length} لغز طول الأسبوع</h3>
+      <p class="small mute" style="margin:0 0 8px">حلها كلها، وارجع حلها مرة ثانية وثالثة. الهدف ٣ دورات قبل ${fmtWeekEnd()}، وكل دورة أسرع وأدق من اللي قبلها. ${W.weak?.length ? `ركزت على: ${W.weak.map(t => THEMES[t]).join(' و')}.` : ''}</p>
+      <div class="stats3"><div><b>${W.cycles.length + 1}</b><span>الدورة</span></div><div><b>${ok}<small>/${done}</small></b><span>صح من أول مرة</span></div><div><b id="wt">${c.t0 ? mmss(Date.now() - c.t0) : '0:00'}</b><span>الوقت</span></div></div>
+      ${W.cycles.length ? `<table class="summary" style="margin-top:10px"><tbody>${W.cycles.map((y, i) => `<tr><td>الدورة ${i + 1}</td><td class="num">${y.ok}/${y.n}</td><td class="num">${mmss(y.ms)}</td></tr>`).join('')}</tbody></table>` : ''}`;
+    clearInterval(woodTimer);
+    woodTimer = setInterval(() => { const t = $('#wt'); if (t && W.cur.t0) t.textContent = mmss(Date.now() - W.cur.t0); }, 1000);
+  }
+  X.cleanup(() => clearInterval(woodTimer));
+  const fmtWeekEnd = () => { const d = new Date(W.wk); d.setDate(d.getDate() + 6); return `${d.getDate()}/${d.getMonth() + 1}`; };
+  function pickRated() {
+    const R = getR().r;
+    const cand = all.map((p, i) => ({ p, i })).filter(x => !prog[x.p.id]);
+    const pool = cand.length ? cand : all.map((p, i) => ({ p, i })).filter(x => !prog[x.p.id]?.first);
+    if (!pool.length) return Math.floor(Math.random() * all.length);
+    pool.sort((a, b) => Math.abs(a.p.rating - R) - Math.abs(b.p.rating - R));
+    const near = pool.slice(0, 12);
+    return near[Math.floor(Math.random() * near.length)].i;
+  }
+  function advance(dir = 1) {
+    if (mode === 'rated') idx = pickRated();
+    else if (mode === 'wood') {
+      if (dir > 0) {
+        if (W.cur.res[P.id] === undefined) { W.cur.res[P.id] = false; }
+        W.cur.i++;
+        if (W.cur.i >= W.ids.length) {
+          const res = Object.values(W.cur.res);
+          const cyc = { n: W.ids.length, ok: res.filter(Boolean).length, ms: Date.now() - (W.cur.t0 || Date.now()), end: Date.now() };
+          W.cycles.push(cyc); W.cur = { i: 0, res: {}, t0: null };
+          ls.set('wood', W);
+          const prev = W.cycles[W.cycles.length - 2];
+          toast(`خلصت الدورة ${W.cycles.length}: ${cyc.ok}/${cyc.n} في ${mmss(cyc.ms)}${prev ? (cyc.ms < prev.ms ? ' · أسرع من قبل 👏' : '') : ''}`);
+        }
+        ls.set('wood', W);
+      } else W.cur.i = Math.max(0, W.cur.i - 1);
+      idx = W.cur.i;
+    } else idx = (idx + dir + list.length) % list.length;
+    load();
+  }
   $$('#th .chip').forEach(c => (c.onclick = () => { ls.set('puzTheme', c.dataset.th); X.go('puzzles'); }));
   const drawStats = () => {
     $('#thstats').innerHTML = Object.keys(THEMES).filter(k => k !== 'all').map(k => { const s = stat(k); return s.n ? `<div class="bar"><span>${THEMES[k]}</span><div class="meter"><i style="width:${pct(s.first, s.n)}%"></i></div><span class="v">${pct(s.first, s.n)}%</span></div>` : ''; }).join('') || '<p class="mute small">حل كم لغز عشان تطلع النسب.</p>';
@@ -428,7 +537,7 @@ export function puzzlesView(v) {
   if (!list.length) { $('#pcoach').innerHTML = '<div><b>ما في ألغاز بهالنوع</b></div>'; drawStats(); return; }
   const board = new Board($('#pb'), { ...S.prefs, evalbar: false }, { onUserMove: tryMove });
   board.setEvalBar(null, true);
-  let idx = list.findIndex(p => !prog[p.id]?.done); if (idx < 0) idx = 0;
+  let idx = mode === 'wood' ? W.cur.i : mode === 'rated' ? pickRated() : list.findIndex(p => !prog[p.id]?.done); if (idx < 0) idx = 0;
   let P, hist, cur, status, step, tries, expect, gen = 0;
   // hist: [{fen, last:[from,to], san, cls}]
   const eng = () => X.getLive();
@@ -436,10 +545,12 @@ export function puzzlesView(v) {
   function counter() {
     const s = stat(theme);
     $('#pm').style.width = pct(s.n, list.length) + '%';
-    $('#pc').textContent = `اللغز ${idx + 1} من ${list.length} · حليت ${s.n} · من أول محاولة ${s.first}`;
+    if (mode === 'wood') { const d = Object.keys(W.cur.res).length; $('#pm').style.width = pct(d, W.ids.length) + '%'; $('#pc').textContent = `اللغز ${W.cur.i + 1} من ${W.ids.length} في هالدورة`; return; }
+    $('#pc').textContent = mode === 'rated' ? `صعوبة هاللغز تقريباً ${P?.rating ?? '—'} · حليت ${s.n} من ${list.length}` : `اللغز ${idx + 1} من ${list.length} · حليت ${s.n} · من أول محاولة ${s.first}`;
   }
   function load() {
     gen++; P = list[idx]; status = 'play'; step = 0; tries = 0; expect = null;
+    if (mode === 'wood' && !W.cur.t0) { W.cur.t0 = Date.now(); ls.set('wood', W); }
     const g = S.games.find(x => x.id === P.gid);
     const c = new Chess(); for (let i = 0; i < P.ply - 1 && g; i++) c.move(g.sans[i]);
     const prevFen = c.fen(); let opp = null;
@@ -452,9 +563,9 @@ export function puzzlesView(v) {
     render(true);
     if (hist.length > 1) setTimeout(() => { if (cur === 0 && status === 'play') { cur = 1; render(); moveSound(opp, new Chess(P.fen)); } }, 600);
     else cur = 0;
-    const tags = P.th.map(t => `<span class="tag">${THEMES[t]}</span>`).join('');
+    const tags = `<span class="tag">صعوبة ${P.rating}</span>`;
     $('#pcoach').innerHTML = `<div><b>دورك تلعب بـ${sideAr(P.color)}</b><span class="mute">في المباراة ضد ${esc(P.opp)} لعبت <bdi dir="ltr">${esc(P.played)}</bdi> (${CLASSES[P.cls].ar}). وش الأفضل؟</span><div style="margin-top:6px">${tags}</div></div>`;
-    counter(); drawStats();
+    counter(); drawStats(); drawRating(); drawWood();
     // نجهز تحليل الموقف من الحين
     expect = null;
   }
@@ -487,7 +598,7 @@ export function puzzlesView(v) {
     const ok = acc.moves.includes(u) || acc.moves.some(x => x.length === 5 && x.slice(0, 4) === u.slice(0, 4) && m.promotion === 'q');
     const c = new Chess(fen); const mv = c.move(m.san);
     if (!ok) {
-      tries++; setTimeout(() => play('wrong'), 100);
+      tries++; setTimeout(() => play('wrong'), 100); rate(false); woodRecord(false);
       board.show(c.fen(), { lastMove: [mv.from, mv.to], interactive: false, icon: { sq: mv.to, cls: 'mistake' } });
       $('#pcoach').innerHTML = `${classIcon('mistake')}<div><b style="color:#f59b4e"><bdi dir="ltr">${esc(m.san)}</bdi> مو هي</b><span class="mute">جرب مرة ثانية.</span></div>`;
       setTimeout(() => { if (my === gen) render(); }, 700);
@@ -528,30 +639,32 @@ export function puzzlesView(v) {
     status = 'done';
     setTimeout(() => play('correct'), 80);
     const first = tries === 0 && !prog[P.id]?.seen;
-    prog[P.id] = { done: true, first, tries: tries + 1 }; ls.set('puz', prog);
-    $('#pcoach').innerHTML = `${classIcon('best')}<div><b style="color:#81b64c">صح! خلصت اللغز</b><span class="mute">${first ? 'من أول محاولة 👏' : `بعد ${tries + 1} محاولات.`} استخدم الأسهم عشان تراجع النقلات.</span></div>`;
+    prog[P.id] = { ...(prog[P.id] || {}), done: true, first, tries: tries + 1 }; ls.set('puz', prog);
+    rate(first); woodRecord(first);
+    $('#pcoach').innerHTML = `${classIcon('best')}<div><b style="color:#81b64c">صح! خلصت اللغز</b><span class="mute">${first ? 'من أول محاولة 👏' : `بعد ${tries + 1} محاولات.`} استخدم الأسهم عشان تراجع النقلات.</span>${themeTags()}</div>`;
     render(); counter(); drawStats();
   }
   $('#hint').onclick = async () => {
     if (status !== 'play') return;
-    prog[P.id] = { ...(prog[P.id] || {}), seen: true }; ls.set('puz', prog);
+    prog[P.id] = { ...(prog[P.id] || {}), seen: true }; ls.set('puz', prog); rate(false); woodRecord(false);
     const lf = hist[hist.length - 1].fen; const a = expect && expect.fen === lf ? await expect.p : await accepted(lf);
     cur = hist.length - 1; render();
     board.cg.setAutoShapes([{ orig: a.best.slice(0, 2), brush: 'yellow' }]);
   };
   $('#sol').onclick = async () => {
     if (status !== 'play') return;
-    prog[P.id] = { ...(prog[P.id] || {}), seen: true }; ls.set('puz', prog);
+    prog[P.id] = { ...(prog[P.id] || {}), seen: true }; ls.set('puz', prog); rate(false); woodRecord(false);
     const fen = hist[hist.length - 1].fen;
     const a = expect && expect.fen === fen ? await expect.p : await accepted(fen);
     cur = hist.length - 1; render();
     board.cg.setAutoShapes([{ orig: a.best.slice(0, 2), dest: a.best.slice(2, 4), brush: 'green' }]);
     const san = pvToSan(fen, [a.best], 1)[0];
-    $('#pcoach').innerHTML = `${classIcon('best')}<div><b>الحل: <bdi dir="ltr">${esc(san)}</bdi></b><span class="mute">العبها على اللوحة عشان تكمّل.</span></div>`;
+    $('#pcoach').innerHTML = `${classIcon('best')}<div><b>الحل: <bdi dir="ltr">${esc(san)}</bdi></b><span class="mute">العبها على اللوحة عشان تكمّل.</span>${themeTags()}</div>`;
   };
   $('#retry').onclick = load;
-  $('#next').onclick = () => { idx = (idx + 1) % list.length; load(); };
-  $('#prevP').onclick = () => { idx = (idx - 1 + list.length) % list.length; load(); };
+  $('#next').onclick = () => advance(1);
+  $('#prevP').onclick = () => advance(-1);
+  if (mode === 'rated') $('#prevP').hidden = true;
   $('#toGame').onclick = e => { e.preventDefault(); X.openGame(P.gid); };
   load();
 }

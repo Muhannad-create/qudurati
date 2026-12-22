@@ -294,3 +294,8 @@ cg-board square.check{background:radial-gradient(ellipse at center,#ff0000 0%,#e
 .stats3 b{display:block;font-size:26px}
 .stats3 small{font-size:14px;opacity:.6}
 .stats3 span{font-size:12px;opacity:.75}
+
+/* تقييم الألغاز */
+.prate .big{font-size:30px;font-weight:800;line-height:1.1}
+.prate .big small{font-size:15px;margin-inline-start:6px}
+.spark{width:45%;max-width:220px;height:40px}
