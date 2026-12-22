@@ -60,7 +60,7 @@ export class Board {
       animation: { enabled: prefs.anim > 0, duration: prefs.anim ?? 200 },
       highlight: { lastMove: true, check: true },
       movable: { free: false, color: 'both', showDests: prefs.legal !== false, dests: dests(this.chess), events: { after: (o, d) => this._after(o, d) } },
-      premovable: { enabled: false },
+      premovable: { enabled: false, events: { set: () => play('premove') } },
       draggable: { showGhost: true },
       drawable: { enabled: true, visible: true },
     });
@@ -78,6 +78,7 @@ export class Board {
   }
   // عرض موقف. opts: {lastMove:[from,to], interactive, icon:{sq, cls}, arrows:[{orig,dest,brush}]}
   show(fen, opts = {}) {
+    this._opts = { ...opts, instant: true };
     this.chess = new Chess(fen);
     const turn = this.chess.turn() === 'w' ? 'white' : 'black';
     const instant = opts.instant || !this._shown; this._shown = true;
@@ -85,7 +86,10 @@ export class Board {
     this.cg.set({
       fen, turnColor: turn, lastMove: opts.lastMove, check: this.chess.inCheck() ? turn : false,
       movable: { color: opts.interactive === false ? undefined : (opts.onlyColor || turn), dests: opts.interactive === false ? new Map() : dests(this.chess) },
+      // بري موف: تحرك وأنت تنتظر دور الخصم، وتنلعب على طول بعد نقلته
+      premovable: { enabled: !!opts.premove && opts.interactive !== false },
     });
+    if (opts.interactive === false || !opts.premove) this.cg.cancelPremove();
     if (instant) this.cg.set({ animation: { enabled: this.prefs.anim > 0, duration: this.prefs.anim } });
     this.setIcon(opts.icon);
     this.cg.setAutoShapes(opts.arrows || []);
@@ -102,6 +106,8 @@ export class Board {
     this.cg.set({ orientation: this.orientation });
     this.wrap.classList.toggle('flipped', this.orientation === 'black');
   }
+  // يلعب البري موف إذا في واحد محفوظ (بعد نقلة الخصم)
+  playPremove() { return this.cg.playPremove(); }
   setEvalBar(ev, hide) {
     this._noBar = !!hide;
     this.barEl.hidden = hide || this.prefs.evalbar === false;
@@ -114,19 +120,29 @@ export class Board {
   async _after(orig, dest) {
     const piece = this.chess.get(orig);
     let promotion;
-    if (piece?.type === 'p' && (dest[1] === '8' || dest[1] === '1')) promotion = await this._askPromo(piece.color, dest);
+    if (piece?.type === 'p' && (dest[1] === '8' || dest[1] === '1')) {
+      promotion = await this._askPromo(piece.color, dest);
+      if (!promotion) { this.show(this.chess.fen(), this._opts); return; } // ألغى الترقية
+    }
     let m = null;
     try { m = this.chess.move({ from: orig, to: dest, promotion }); } catch {}
     if (!m) { play('illegal'); this.show(this.chess.fen()); return; }
     moveSound(m, this.chess);
     this.onUserMove?.(m, this.chess);
   }
+  // اختيار الترقية مثل lichess: عمود فوق مربع الترقية، الوزير أول. الضغط برا يلغي
   _askPromo(color, dest) {
     return new Promise(res => {
       const el = this.promoEl;
-      el.innerHTML = ['q', 'r', 'b', 'n'].map(p => `<button type="button" data-p="${p}" aria-label="${p}"><piece class="${color === 'w' ? 'white' : 'black'} ${{ q: 'queen', r: 'rook', b: 'bishop', n: 'knight' }[p]}"></piece></button>`).join('');
+      const f = dest.charCodeAt(0) - 97, x = this.orientation === 'white' ? f : 7 - f;
+      const atTop = (this.orientation === 'white') === (color === 'w');
+      const NAME = { q: 'queen', n: 'knight', r: 'rook', b: 'bishop' }, AR = { q: 'وزير', n: 'حصان', r: 'قلعة', b: 'فيل' };
+      el.innerHTML = `<div class="cg-wrap promo-col" style="left:${x * 12.5}%;${atTop ? 'top:0' : 'bottom:0'};flex-direction:${atTop ? 'column' : 'column-reverse'}">${['q', 'n', 'r', 'b'].map(p => `<button type="button" data-p="${p}" aria-label="${AR[p]}" title="${AR[p]}"><piece class="${color === 'w' ? 'white' : 'black'} ${NAME[p]}"></piece></button>`).join('')}</div>`;
       el.hidden = false;
-      el.onclick = e => { const b = e.target.closest('button'); if (!b) return; el.hidden = true; res(b.dataset.p); };
+      const done = p => { el.hidden = true; removeEventListener('keydown', key); res(p); };
+      const key = e => { if (e.key === 'Escape') done(null); };
+      addEventListener('keydown', key);
+      el.onclick = e => { const b = e.target.closest('button[data-p]'); done(b ? b.dataset.p : null); };
     });
   }
 }

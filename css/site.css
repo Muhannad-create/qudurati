@@ -142,12 +142,14 @@ cg-board square.check{background:radial-gradient(ellipse at center,#ff0000 0%,#e
 .evalbar{position:relative;border-radius:4px;overflow:hidden;background:#403d39}
 .evalfill{position:absolute;left:0;right:0;bottom:0;height:var(--w,50%);background:#f2f1ee;transition:height .4s}
 .flipped .evalfill{bottom:auto;top:0}
-.evaltxt{position:absolute;left:0;right:0;text-align:center;font:700 11px/1 system-ui,sans-serif;padding:4px 0}
+.evaltxt{position:absolute;left:0;right:0;text-align:center;font:700 12px/1 system-ui,sans-serif;padding:5px 0}
 .evaltxt.low{bottom:0;color:#403d39}.evaltxt.high{top:0;color:#f2f1ee}
 .flipped .evaltxt.low{top:0;bottom:auto}.flipped .evaltxt.high{bottom:0;top:auto}
-.promo{position:absolute;inset:0;z-index:20;background:#000a;display:flex;align-items:center;justify-content:center;gap:6px}
-.promo button{width:18%;aspect-ratio:1;background:var(--sq-light);border-radius:8px;padding:0;box-shadow:none;position:relative}
-.promo piece{position:absolute;inset:6%;width:88%;height:88%;background-size:cover}
+.promo{position:absolute;inset:0;z-index:20;background:#0009}
+.promo-col{position:absolute;width:12.5%;display:flex;padding:0;margin:0}
+.promo-col button{width:100%;height:auto;aspect-ratio:1;min-height:0;margin:0;padding:0;border-radius:50%;background:#b0b0b0;box-shadow:none;position:relative;transition:border-radius .12s,background .12s}
+.promo-col button:hover,.promo-col button:focus-visible{background:var(--acc);border-radius:6px}
+.promo-col piece{position:absolute;inset:8%;width:84%;height:84%;background-size:cover;pointer-events:none}
 .player{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 2px;font-weight:600}
 .player .clk{font-variant-numeric:tabular-nums;background:var(--panel2);padding:2px 10px;border-radius:6px;font-size:15px;direction:ltr}
 
@@ -313,3 +315,6 @@ a.wtask[href]:hover{background:var(--btn2)}
 .wcmp>div{background:var(--panel2);border-radius:8px;padding:10px 12px;display:flex;flex-direction:column;gap:2px}
 .wcmp b{font-size:22px}
 @media (max-width:899px){.wcmp{grid-template-columns:repeat(2,1fr)}}
+.freshpill{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:60;border-radius:99px;padding:0 20px;min-height:40px;box-shadow:0 4px 14px #0008}
+.sndup .field{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0}
+.sndup .field span{display:flex;gap:6px}

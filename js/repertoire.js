@@ -157,7 +157,7 @@ function treeView(T) {
   const S = X.S;
   let color = ls.get('opColor', 'w');
   let path = ls.get('opPath:' + color, []);
-  const board = new Board($('#ob'), { ...S.prefs, evalbar: false }, { onUserMove: userMove });
+  const board = new Board($('#ob'), { ...S.prefs, evalbar: true }, { onUserMove: userMove });
   board.setEvalBar(null, true);
   board.flip(cgColor(color));
   let fens;
@@ -177,6 +177,7 @@ function treeView(T) {
     const E = node ? engineInfo(node, color) : null;
     const arrows = E ? [{ orig: E.best.slice(0, 2), dest: E.best.slice(2, 4), brush: 'green' }] : [];
     board.show(fen, { lastMove: lm, arrows, instant });
+    board.setEvalBar(E ? E.line : null, !E);
     let name = null; for (let i = fens.length - 1; i >= 0 && !name; i--) name = bookName(fens[i]);
     const moves = node ? Object.values(node.moves).sort((a, b) => b.n - a.n) : [];
     const scoreCls = s => (s >= 55 ? 'win' : s <= 45 ? 'loss' : '');
@@ -248,8 +249,9 @@ function trainView(T) {
   const D = deck(pool);
   // مع الفلتر: كل بطاقات الخط (مو بس المستحقة)
   let queue = filter ? [...D.due, ...pool.filter(c => !D.due.includes(c))].slice(0, 20) : [...D.due, ...D.newList];
-  const board = new Board($('#ob'), { ...S.prefs, evalbar: false }, { onUserMove: tryMove });
+  const board = new Board($('#ob'), { ...S.prefs, evalbar: true }, { onUserMove: tryMove });
   board.setEvalBar(null, true);
+  const cardEval = () => { const E = engineInfo(T.trees[C.color].get(fenKey(C.fen)), C.color); if (E) board.setEvalBar(E.line); };
   let C = null, hist = [], cur = 0, state = 'idle', tries = 0, done = 0, firstOk = 0, gen = 0;
   const total = queue.length;
   const st = srsGet();
@@ -277,7 +279,7 @@ function trainView(T) {
   function buttons(html) { $('#obtns').innerHTML = html; }
 
   function load() {
-    gen++; tries = 0; state = 'play';
+    gen++; tries = 0; state = 'play'; board.setEvalBar(null, true);
     C = queue[0];
     if (!C) return finished();
     board._shown = false; board.flip(cgColor(C.color));
@@ -354,6 +356,7 @@ function trainView(T) {
     if (!ok) queue.push(C);
   }
   function showAnswer(afterRedo, altSan) {
+    cardEval();
     const s = st[C.key];
     const nextIn = s.box ? `ترجع لك بعد ${BOXES[s.box]} ${BOXES[s.box] === 1 ? 'يوم' : 'أيام'}` : 'بترجع لك آخر الجلسة';
     $('#ocoach').innerHTML = `${classIcon('best')}<div><b style="color:${CLASSES.best.color}">${afterRedo ? 'تمام، ثبّتها' : altSan ? 'نقلة زينة' : 'صح!'}</b>${altSan ? `<span>${nota(altSan)} مقبولة، والمحرك يفضّل ${nota(C.bestSan)}.</span>` : ''}<span class="why best">الخطة: ${nota(lineText(pvToSan(C.fen, C.pv, 5), C.ply))}</span><span class="small mute">${nextIn}.</span></div>`;

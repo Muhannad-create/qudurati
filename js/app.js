@@ -2,7 +2,7 @@
 import { Chess } from '../vendor/chess.js';
 import { $, $$, esc, fmt, fmt1, fmtDate, fmtClock, ls, idb, toast, pct, logAct, dayKey } from './util.js';
 import { Board, THEMES, applyTheme, classIcon } from './board.js';
-import { play, moveSound, soundPrefs } from './sound.js';
+import { play, moveSound, soundPrefs, SOUND_KINDS, setCustomSound, hasCustom } from './sound.js';
 import { Engine, analyzeGame } from './engine.js';
 import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct, moverPct, fenKey, toLite, fromLite } from './review.js';
 import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, fetchRecent, monthPgnUrl } from './data.js';
@@ -13,7 +13,7 @@ import { initOpenings, openingsView, dueCount } from './repertoire.js';
 import { computeWhen } from './when.js';
 import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
 
-const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
+const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2, premove: true };
 const S = {
   prefs: { ...DEFAULT_PREFS, ...ls.get('prefs', {}) },
   user: ls.get('user', ''), games: [], analyses: {}, reviews: {}, demo: false, stats: null, profile: null,
@@ -82,7 +82,8 @@ function mergeGames(list) {
 async function saveGames() { if (!S.demo && S.user) await idb.set('games:' + S.user.toLowerCase(), S.games); }
 
 async function boot() {
-  applyTheme(S.prefs.theme); soundPrefs(S.prefs); document.documentElement.dataset.theme = S.prefs.ui;
+  applyTheme(S.prefs.theme); soundPrefs(S.prefs);
+  for (const k of Object.keys(SOUND_KINDS)) idb.get('snd:' + k).then(b => b && setCustomSound(k, b).catch(() => {})); document.documentElement.dataset.theme = S.prefs.ui;
   await loadBook();
   // ملف بيانات جاهز (أجهّزه لك أنا من حسابك) إذا موجود
   let manifest = null;
@@ -143,8 +144,8 @@ async function syncNow(quiet) {
       enqueue(fresh.slice(0, 15).map(g => g.id), true);
       const g = fresh[0];
       toast(`جبت ${fresh.length} مباراة جديدة. آخر وحدة ضد ${g.opp} (${{ win: 'فوز', loss: 'خسارة', draw: 'تعادل' }[g.res]}). جاري تحليلها…`, 5000);
-      const name = (location.hash.slice(1) || 'home').split('-')[0];
-      if (['home', 'games', 'insights'].includes(name)) route();
+      // ما نعيد رسم الصفحة بروحنا (يقطع عليك اللي تسويه). نطلع زر صغير بس
+      freshPill(`${fresh.length} ${fresh.length === 1 ? 'مباراة جديدة' : 'مباريات جديدة'} · اعرض`);
     } else if (!quiet) toast('ما في مباريات جديدة');
     lab.textContent = 'محدّث ' + new Date().toLocaleTimeString('ar', { hour: 'numeric', minute: '2-digit' });
   } catch (e) {
@@ -168,6 +169,15 @@ function enqueue(ids, front) {
   S.queue = front ? [...ids, ...S.queue] : [...S.queue, ...ids];
   runQueue();
 }
+// زر صغير فوق: «فيه جديد، اضغط عشان تشوفه» بدل ما الصفحة تتحدث بروحها
+function freshPill(text) {
+  let p = $('#freshPill');
+  if (!p) { p = document.createElement('button'); p.type = 'button'; p.id = 'freshPill'; p.className = 'freshpill'; document.body.append(p); }
+  p.textContent = text; p.hidden = false;
+  p.onclick = () => { p.hidden = true; route(); };
+}
+// التحليل في الخلفية يوقف وأنت تلعب ضد البوت (عشان البوت ما يثقل)
+const busyPlaying = () => /^#bot/.test(location.hash) && !!document.querySelector('#bside #resign');
 async function runQueue() {
   if (S.running) return;
   S.running = true; S.stopJob = false;
@@ -175,6 +185,7 @@ async function runQueue() {
   const bar = $('#jobbar');
   bar.hidden = false;
   while (S.queue.length && !S.stopJob) {
+    while (busyPlaying() && !S.stopJob) { $('#jobtxt').textContent = 'التحليل موقف لين تخلص لعبك ضد البوت'; await new Promise(r => setTimeout(r, 2000)); }
     const id = S.queue.shift(), g = byId(id);
     if (!g || S.analyses[id]) continue;
     const label = `تحليل ${done + 1} من ${done + 1 + S.queue.length}: ضد ${g.opp}`;
@@ -198,6 +209,7 @@ $('#jobstop').onclick = () => { S.stopJob = true; S.queue = []; batchEng?.stop()
 // ———————————————————— التنقل ————————————————————
 const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, bot: botView, puzzles: puzzlesView, openings: openingsView, analysis, prefs, account };
 function route() {
+  if ($('#freshPill')) $('#freshPill').hidden = true;
   cleanup.forEach(f => { try { f(); } catch {} }); cleanup = [];
   liveEng?.stop();
   const name = (location.hash.slice(1) || 'home').split('-')[0];
@@ -209,7 +221,7 @@ function route() {
   try { const n = S.games.length ? dueCount() : 0, b = $('#opBadge'); if (b) { b.hidden = !n; b.textContent = n; } } catch {}
 }
 const go = h => { if (location.hash === '#' + h) route(); else location.hash = h; };
-const CTX = { S, lite, getLive, go, openGame: id => openGame(id), cleanup: f => cleanup.push(f), curTc, tcChips, bindTcChips };
+const CTX = { S, setPref: (k, v) => { S.prefs[k] = v; ls.set('prefs', S.prefs); }, lite, getLive, go, openGame: id => openGame(id), cleanup: f => cleanup.push(f), curTc, tcChips, bindTcChips };
 initTrain(CTX); initOpenings(CTX);
 
 // ———————————————————— عناصر مشتركة ————————————————————
@@ -321,7 +333,7 @@ function home(v) {
   $$('tr[data-id]', v).forEach(tr => (tr.onclick = () => openGame(tr.dataset.id)));
   $('#an10').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).slice(0, 10).map(g => g.id));
   $('#anAll').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).map(g => g.id));
-  const re = () => route(); document.addEventListener('analyzed', re); cleanup.push(() => document.removeEventListener('analyzed', re));
+  const re = () => freshPill('تحليل جديد جاهز · اعرض'); document.addEventListener('analyzed', re); cleanup.push(() => document.removeEventListener('analyzed', re));
 }
 
 function openGame(id) { S.current = id; ls.set('current', id); go('review'); }
@@ -1062,7 +1074,12 @@ function prefs(v) {
       <h2 style="margin-top:24px">الصوت</h2>
       ${toggle('sound', 'الأصوات')}
       <div class="field"><label for="p_vol">مستوى الصوت</label><input type="range" id="p_vol" min="0" max="1" step="0.05" value="${P.vol}" style="width:160px"></div>
-      <div class="row" style="padding-top:12px">${[['move', 'حركة'], ['capture', 'أكل'], ['castle', 'تبييت'], ['check', 'كش'], ['promote', 'ترقية'], ['mate', 'كش مات']].map(([k, t]) => `<button type="button" class="ghost sm" data-snd="${k}">${t}</button>`).join('')}</div>
+      <p class="small mute" style="margin:10px 0 4px">جرّب الأصوات:</p>
+      <div class="row">${[...Object.entries(SOUND_KINDS), ['mate', 'كش مات']].map(([k, t]) => `<button type="button" class="ghost sm" data-snd="${k}">${t}</button>`).join('')}</div>
+      <details style="margin-top:14px"><summary style="cursor:pointer;font-weight:700">أصوات من جهازك</summary>
+        <p class="small mute">إذا عندك ملفات صوت تحبها (mp3 أو wav أو ogg)، ارفعها هني وتشتغل بدل الأصوات الأساسية. تنحفظ في متصفحك بس.</p>
+        <div class="sndup">${Object.entries(SOUND_KINDS).map(([k, t]) => `<div class="field"><label>${t}</label><span><input type="file" accept="audio/*" data-up="${k}" hidden><button type="button" class="ghost sm" data-pick="${k}">${hasCustom(k) ? 'غيّر الملف' : 'ارفع ملف'}</button>${hasCustom(k) ? `<button type="button" class="ghost sm" data-clr="${k}">رجّع الأساسي</button>` : ''}</span></div>`).join('')}</div>
+      </details>
       <h2 style="margin-top:24px">المحرك</h2>
       ${select('depth', 'عمق التحليل', [[10, '10 (سريع)'], [12, '12'], [14, '14 (موصى به)'], [16, '16'], [18, '18 (بطيء وأدق)']])}
       ${select('lines', 'عدد خطوط المحرك', [[1, '1'], [2, '2'], [3, '3']])}
@@ -1081,6 +1098,15 @@ function prefs(v) {
   $('#p_vol').oninput = e => { P.vol = +e.target.value; save(); };
   $('#p_vol').onchange = () => play('move');
   $$('[data-snd]', v).forEach(bn => (bn.onclick = () => play(bn.dataset.snd)));
+  $$('[data-pick]', v).forEach(bn => (bn.onclick = () => $(`[data-up="${bn.dataset.pick}"]`).click()));
+  $$('[data-up]', v).forEach(inp => (inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return;
+    if (f.size > 2e6) return toast('الملف كبير. اختار ملف أصغر من ٢ ميجا.');
+    const buf = await f.arrayBuffer();
+    try { await setCustomSound(inp.dataset.up, buf); } catch { return toast('ما قدرت أشغّل هالملف. جرّب mp3 أو wav.'); }
+    await idb.set('snd:' + inp.dataset.up, buf); play(inp.dataset.up); route();
+  }));
+  $$('[data-clr]', v).forEach(bn => (bn.onclick = async () => { await setCustomSound(bn.dataset.clr, null); await idb.set('snd:' + bn.dataset.clr, null); route(); }));
 }
 
 // ———————————————————— ربط الحساب ————————————————————

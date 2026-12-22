@@ -123,8 +123,11 @@ export function botView(v) {
     </div>
     <div class="side" id="bside"></div>
   </div>`;
-  const board = new Board($('#bb'), { ...S.prefs, evalbar: false }, { onUserMove: userMove });
-  board.setEvalBar(null, true);
+  let showEval = ls.get('botEval', true);
+  const board = new Board($('#bb'), { ...S.prefs, evalbar: true }, { onUserMove: userMove });
+  board.setEvalBar(null, !showEval);
+  let lastEv = null;
+  const evBar = ev => { if (ev) lastEv = ev; board.setEvalBar(lastEv, !showEval); };
   let G = null; // اللعبة الحالية
 
   const bot = () => BOTS.find(b => b.id === st.bot) || BOTS[2];
@@ -173,7 +176,7 @@ export function botView(v) {
     const c = new Chess(); for (const m of s.line) c.move(m);
     G = { b, me: s.color, start: s, chess: c, sans: [...s.line], fromPly: s.line.length, cls: [], pre: null, over: false, botLoss: 0, view: null, hint: 0, takebacks: 0 };
     getEng().newGame();
-    renderPlaying(); showCurrent();
+    renderPlaying(); showCurrent(); play('start'); lastEv = null; evBar(null);
     if (c.turn() !== G.me) botTurn(); else preAnalyze();
   }
   const getEng = () => X.getLive();
@@ -187,7 +190,13 @@ export function botView(v) {
         <button type="button" class="ghost" id="hint">تلميح</button>
         <button type="button" class="ghost" id="undo">ارجع نقلة</button>
         <button type="button" class="ghost" id="resign">استسلم</button>
+      </div>
+      <div class="row btnrow">
+        <button type="button" class="ghost sm" id="evTog" aria-pressed="${showEval}">${showEval ? 'خبّي شريط التقييم' : 'أظهر شريط التقييم'}</button>
+        <button type="button" class="ghost sm" id="pmTog" aria-pressed="${S.prefs.premove !== false}">${S.prefs.premove !== false ? 'البري موف: شغّال' : 'البري موف: مطفي'}</button>
       </div>`;
+    $('#evTog').onclick = () => { showEval = !showEval; ls.set('botEval', showEval); evBar(); $('#evTog').textContent = showEval ? 'خبّي شريط التقييم' : 'أظهر شريط التقييم'; };
+    $('#pmTog').onclick = () => { const on = S.prefs.premove === false; X.setPref('premove', on); $('#pmTog').textContent = on ? 'البري موف: شغّال' : 'البري موف: مطفي'; showCurrent(); };
     $('#nav').onclick = e => { const k = e.target.closest('button')?.dataset.k; if (k) nav(k); };
     $('#mv').onclick = e => { const i = e.target.closest('button')?.dataset.i; if (i) viewAt(+i); };
     $('#hint').onclick = hint;
@@ -205,7 +214,8 @@ export function botView(v) {
   function showCurrent(opts = {}) {
     const c = G.chess, h = c.history({ verbose: true }).at(-1);
     const lm = h ? [h.from, h.to] : (() => { const t = new Chess(); G.sans.forEach(s => t.move(s)); const x = t.history({ verbose: true }).at(-1); return x ? [x.from, x.to] : undefined; })();
-    board.show(c.fen(), { lastMove: lm, interactive: !G.over && c.turn() === G.me, onlyColor: G.me === 'w' ? 'white' : 'black', ...opts });
+    const premove = S.prefs.premove !== false;
+    board.show(c.fen(), { lastMove: lm, interactive: !G.over && (c.turn() === G.me || premove), premove, onlyColor: G.me === 'w' ? 'white' : 'black', ...opts });
   }
   function viewAt(n) {
     n = Math.max(0, Math.min(G.sans.length, n));
@@ -227,6 +237,7 @@ export function botView(v) {
   function preAnalyze() {
     const fen = G.chess.fen();
     G.pre = { fen, p: getEng().analyze(fen, { depth: 12, multipv: 1, maxTime: 2500 }) };
+    const g0 = G; G.pre.p.then(r => { if (g0 === G && G.chess.fen() === fen) evBar(r.lines[0]); });
   }
 
   async function userMove(m) {
@@ -236,13 +247,14 @@ export function botView(v) {
     G.sans.push(mv.san); G.view = null; G.hint = 0;
     const idx = G.sans.length - 1;
     G.cls[idx] = null; drawMoves();
-    board.show(G.chess.fen(), { lastMove: [mv.from, mv.to], interactive: false });
+    showCurrent(); // تقدر تحط بري موف وأنت تنتظر
     const gen = G;
     // تقييم النقلة
     const pre = G.pre && G.pre.fen === before ? await G.pre.p : await getEng().analyze(before, { depth: 12, maxTime: 2500 });
     if (gen !== G) return;
     const after = await getEng().analyze(G.chess.fen(), { depth: 12, maxTime: 2500 });
     if (gen !== G || G.sans.length - 1 !== idx) return;
+    evBar(after.lines[0]);
     const bestUci = pre.lines[0]?.pv?.[0] || pre.best;
     const loss = Math.max(0, moverPct(pre.lines[0], G.me) - moverPct(after.lines[0], G.me));
     const inBook = idx < 30 && getBook()?.[fenKey(G.chess.fen())] !== undefined && loss < 5;
@@ -321,7 +333,7 @@ export function botView(v) {
     $('#pTop').classList.remove('thinking');
     const mv = G.chess.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] });
     G.sans.push(mv.san); G.cls.push(null);
-    if (G.view == null) { showCurrent(); moveSound(mv, G.chess); }
+    if (G.view == null) { showCurrent(); moveSound(mv, G.chess); if (!G.chess.isGameOver()) setTimeout(() => { if (G.view == null && !G.over && G.chess.turn() === G.me) board.playPremove(); }, 30); }
     { const c = $('#coach'); if (c) { c.querySelector('.hnote')?.remove(); if (G.human) (c.querySelector(':scope > div') || c).insertAdjacentHTML('beforeend', `<p class="small mute hnote" style="margin:6px 0 0;width:100%">البوت لعب <bdi dir="ltr">${esc(mv.san)}</bdi>: نفس اللي لعبوه ضدك ${G.human.n} من ${G.human.of} خصوم في هالموقف.</p>`); } }
     drawMoves();
     if (!checkEnd()) preAnalyze();
@@ -566,8 +578,10 @@ export function puzzlesView(v) {
     $('#thstats').innerHTML = Object.keys(THEMES).filter(k => k !== 'all').map(k => { const s = stat(k); return s.n ? `<div class="bar"><span>${THEMES[k]}</span><div class="meter"><i style="width:${pct(s.first, s.n)}%"></i></div><span class="v">${pct(s.first, s.n)}%</span></div>` : ''; }).join('') || '<p class="mute small">حل كم لغز عشان تطلع النسب.</p>';
   };
   if (!list.length) { $('#pcoach').innerHTML = '<div><b>ما في ألغاز بهالنوع</b></div>'; drawStats(); return; }
-  const board = new Board($('#pb'), { ...S.prefs, evalbar: false }, { onUserMove: tryMove });
+  const board = new Board($('#pb'), { ...S.prefs, evalbar: true }, { onUserMove: tryMove });
   board.setEvalBar(null, true);
+  // التقييم يطلع بعد الحل بس (قبلها يعطيك الجواب)
+  const puzEval = () => { const t = S.analyses[P.gid]?.evals?.[P.ply]?.[0]; if (t) board.setEvalBar({ cp: t[0] ?? undefined, mate: t[1] ?? undefined, mateWinner: t[2] ?? undefined }); };
   let idx = mode === 'wood' ? W.cur.i : mode === 'rated' ? pickRated() : list.findIndex(p => !prog[p.id]?.done); if (idx < 0) idx = 0;
   let P, hist, cur, status, step, tries, expect, gen = 0;
   // hist: [{fen, last:[from,to], san, cls}]
@@ -580,7 +594,7 @@ export function puzzlesView(v) {
     $('#pc').textContent = mode === 'rated' ? `صعوبة هاللغز تقريباً ${P?.rating ?? '—'} · حليت ${s.n} من ${list.length}` : `اللغز ${idx + 1} من ${list.length} · حليت ${s.n} · من أول محاولة ${s.first}`;
   }
   function load() {
-    gen++; P = list[idx]; status = 'play'; step = 0; tries = 0; expect = null;
+    gen++; P = list[idx]; status = 'play'; step = 0; tries = 0; expect = null; board.setEvalBar(null, true);
     if (mode === 'wood' && !W.cur.t0) { W.cur.t0 = Date.now(); ls.set('wood', W); }
     const g = S.games.find(x => x.id === P.gid);
     const c = new Chess(); for (let i = 0; i < P.ply - 1 && g; i++) c.move(g.sans[i]);
@@ -671,7 +685,7 @@ export function puzzlesView(v) {
     setTimeout(() => play('correct'), 80);
     const first = tries === 0 && !prog[P.id]?.seen;
     prog[P.id] = { ...(prog[P.id] || {}), done: true, first, tries: tries + 1 }; ls.set('puz', prog);
-    rate(first); woodRecord(first); logAct('puz');
+    rate(first); woodRecord(first); logAct('puz'); puzEval();
     $('#pcoach').innerHTML = `${classIcon('best')}<div><b style="color:#81b64c">صح! خلصت اللغز</b><span class="mute">${first ? 'من أول محاولة 👏' : `بعد ${tries + 1} محاولات.`} استخدم الأسهم عشان تراجع النقلات.</span>${themeTags()}</div>`;
     render(); counter(); drawStats();
   }
@@ -690,6 +704,7 @@ export function puzzlesView(v) {
     cur = hist.length - 1; render();
     board.cg.setAutoShapes([{ orig: a.best.slice(0, 2), dest: a.best.slice(2, 4), brush: 'green' }]);
     const san = pvToSan(fen, [a.best], 1)[0];
+    puzEval();
     $('#pcoach').innerHTML = `${classIcon('best')}<div><b>الحل: <bdi dir="ltr">${esc(san)}</bdi></b><span class="mute">العبها على اللوحة عشان تكمّل.</span>${themeTags()}</div>`;
   };
   $('#retry').onclick = load;
