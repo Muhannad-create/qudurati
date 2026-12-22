@@ -9,6 +9,7 @@ import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile,
 import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
 import { openingLessons, repertoire } from './openings.js';
 import { explainMistake, punish } from './explain.js';
+import { initOpenings, openingsView, dueCount } from './repertoire.js';
 import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
 
 const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2 };
@@ -194,7 +195,7 @@ async function runQueue() {
 $('#jobstop').onclick = () => { S.stopJob = true; S.queue = []; batchEng?.stop(); };
 
 // ———————————————————— التنقل ————————————————————
-const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, bot: botView, puzzles: puzzlesView, analysis, prefs, account };
+const VIEWS = { home, games, review: reviewView, insights: insightsView, plan, bot: botView, puzzles: puzzlesView, openings: openingsView, analysis, prefs, account };
 function route() {
   cleanup.forEach(f => { try { f(); } catch {} }); cleanup = [];
   liveEng?.stop();
@@ -204,9 +205,11 @@ function route() {
   const v = $('#view'); v.innerHTML = '';
   fn(v);
   scrollTo(0, 0);
+  try { const n = S.games.length ? dueCount() : 0, b = $('#opBadge'); if (b) { b.hidden = !n; b.textContent = n; } } catch {}
 }
 const go = h => { if (location.hash === '#' + h) route(); else location.hash = h; };
-initTrain({ S, lite, getLive, go, openGame: id => openGame(id), cleanup: f => cleanup.push(f), curTc, tcChips, bindTcChips });
+const CTX = { S, lite, getLive, go, openGame: id => openGame(id), cleanup: f => cleanup.push(f), curTc, tcChips, bindTcChips };
+initTrain(CTX); initOpenings(CTX);
 
 // ———————————————————— عناصر مشتركة ————————————————————
 const RES_AR = { win: 'ف', loss: 'خ', draw: 'ت' };
@@ -270,6 +273,7 @@ function home(v) {
       <div class="row" style="margin-top:22px">
         <a class="btn" href="#insights">نقاط القوة والضعف</a>
         <a class="btn ghost" href="#plan" style="color:#ecebe8;background:#ffffff14;border-color:#ffffff22">خطة التطوير</a>
+        ${(() => { const n = dueCount(); return n ? `<a class="btn ghost" href="#openings" style="color:#ecebe8;background:#ffffff14;border-color:#ffffff22">تدريب الافتتاح اليوم (${n})</a>` : ''; })()}
       </div>
     </div>
     <div class="hero-board"><div class="boardwrap" id="heroBoard"></div><p class="small mute" style="text-align:center;margin-top:8px">آخر مباراة: ضد ${esc(last.opp)} · ${fmtDate(last.end)}</p></div>

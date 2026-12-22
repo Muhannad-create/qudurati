@@ -273,3 +273,24 @@ cg-board square.check{background:radial-gradient(ellipse at center,#ff0000 0%,#e
 .kmi b{font-size:15px}
 .coach .btnrow>*{flex:1 1 auto;white-space:nowrap}
 .review .side>.coach{margin-bottom:12px}
+
+/* افتتاحياتي */
+.tabs a{position:relative}
+.badge{position:absolute;inset-inline-end:10px;top:50%;transform:translateY(-50%);min-width:20px;height:20px;padding:0 6px;border-radius:99px;background:#fa412d;color:#fff;font:700 12px/20px inherit;font-style:normal;text-align:center}
+@media (max-width:899px){.badge{top:2px;transform:none;inset-inline-end:2px;min-width:16px;height:16px;font-size:10px;line-height:16px;padding:0 4px}}
+.crumbs{display:flex;flex-wrap:wrap;gap:2px;direction:ltr;justify-content:flex-end}
+.crumbs button{min-height:28px;padding:0 6px;background:transparent;box-shadow:none;color:inherit;font-weight:600;margin:0;gap:3px}
+.crumbs button:last-child{background:#ffffff26}
+.crumbs button:hover{background:var(--btn2)}
+.tree{padding:6px}
+.trow{display:grid;grid-template-columns:70px 1fr 50px 64px;align-items:center;gap:8px;width:100%;min-height:40px;padding:4px 10px;background:transparent;box-shadow:none;color:inherit;font-weight:400;border-radius:6px;margin:0;text-align:start}
+.trow:hover{background:var(--panel2)}
+.trow.th{font-size:12px;color:var(--mute,#999);min-height:28px;cursor:default}
+.trow.th:hover{background:transparent}
+.trow b{font-size:16px}
+.trow .tags{display:flex;flex-wrap:wrap;gap:2px}
+.ktag:not(.ok):not(.no){background:#ffffff1a;color:inherit}
+.stats3{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;text-align:center}
+.stats3 b{display:block;font-size:26px}
+.stats3 small{font-size:14px;opacity:.6}
+.stats3 span{font-size:12px;opacity:.75}
