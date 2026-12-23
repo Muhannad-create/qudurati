@@ -134,11 +134,26 @@ function fromApiGame(g, me) {
 }
 
 // fresh: نتخطى كاش المتصفح (وكاش chess.com إذا bust) عشان المباراة اللي توها خلصت تطلع
+// سجل آخر طلبات التحديث (يطلع في التضبيطات عشان نعرف وين المشكلة)
+export const SYNC_LOG = [];
+const logReq = (url, what) => { SYNC_LOG.push({ t: Date.now(), url: url.replace(API, ''), what }); if (SYNC_LOG.length > 40) SYNC_LOG.shift(); };
 async function getJSON(url, fresh, bust) {
   const u = bust ? url + (url.includes('?') ? '&' : '?') + '_=' + Date.now() : url;
-  const r = await fetch(u, { headers: { accept: 'application/json' }, cache: fresh ? 'no-cache' : 'default' });
-  if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
-  return r.json();
+  let r;
+  try { r = await fetch(u, { headers: { accept: 'application/json' }, cache: fresh ? 'no-cache' : 'default' }); }
+  catch (e) {
+    logReq(u, 'ما وصل: ' + e.message);
+    if (bust) return getJSON(url, fresh, false); // يمكن chess.com ما يحب الرابط المعدل: نرجع للعادي
+    throw e;
+  }
+  if (!r.ok) {
+    logReq(u, 'HTTP ' + r.status);
+    if (bust && r.status !== 404) return getJSON(url, fresh, false);
+    const e = new Error('HTTP ' + r.status); e.status = r.status; throw e;
+  }
+  const j = await r.json();
+  logReq(u, 'تمام' + (j.games ? ` · ${j.games.length} مباراة، آخرها ${j.games.length ? new Date(Math.max(...j.games.map(g => g.end_time || 0)) * 1000).toLocaleString('en-GB') : '—'}` : j.archives ? ` · ${j.archives.length} شهر، آخرها ${j.archives.at(-1)?.split('/games/')[1]}` : ''));
+  return j;
 }
 
 // هل نقدر نتصل بـ chess.com مباشرة من هذي الصفحة؟
@@ -183,6 +198,18 @@ export async function fetchRecent(user, bust) {
   let stats = null;
   if (st) { stats = {}; for (const k of ['bullet', 'blitz', 'rapid', 'daily']) { const x = st['chess_' + k]?.last?.rating; if (x) stats[k] = x; } }
   return { games, stats };
+}
+
+// نسخة من مبارياتك يجيبها GitHub كل ١٠ دقايق (data/recent.json): تشتغل حتى لو متصفحك ما وصل chess.com
+export async function fetchMirror(user) {
+  const url = 'data/recent.json?t=' + Date.now();
+  let r;
+  try { r = await fetch(url, { cache: 'no-store' }); } catch (e) { logReq('GitHub: recent.json', 'ما وصل: ' + e.message); throw e; }
+  if (!r.ok) { logReq('GitHub: recent.json', 'HTTP ' + r.status); const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
+  const j = await r.json();
+  if (j.user?.toLowerCase() !== user.toLowerCase()) return { games: [], stats: null, t: 0 };
+  logReq('GitHub: recent.json', `تمام · ${j.games.length} مباراة، آخرها ${j.games.length ? new Date(Math.max(...j.games.map(g => g.end_time || 0)) * 1000).toLocaleString('en-GB') : '—'} · نسخة ${new Date(j.t).toLocaleTimeString('en-GB')}`);
+  return { games: j.games.map(g => fromApiGame(g, user)).filter(Boolean), stats: j.stats, t: j.t };
 }
 
 export function importPgnText(text, me) {

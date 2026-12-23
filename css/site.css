@@ -347,3 +347,4 @@ a.wtask[href]:hover{background:var(--btn2)}
 .rcnum b{font-size:20px}
 .chart.sm{height:170px;touch-action:pan-y}
 .chart .tip{fill:var(--text,#fff);font-weight:700;font-size:13px}
+.diag{direction:ltr;text-align:left;white-space:pre-wrap;font-size:12px;background:var(--panel2);border-radius:8px;padding:10px;margin-top:8px;max-height:260px;overflow:auto}

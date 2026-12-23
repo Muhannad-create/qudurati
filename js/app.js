@@ -5,13 +5,14 @@ import { Board, THEMES, applyTheme, classIcon } from './board.js';
 import { play, moveSound, soundPrefs, SOUND_KINDS, setCustomSound, hasCustom } from './sound.js';
 import { Engine, analyzeGame } from './engine.js';
 import { CLASSES, CLASS_ORDER, classifyGame, explain, pvToSan, evalText, winPct, moverPct, fenKey, toLite, fromLite } from './review.js';
-import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, fetchRecent, monthPgnUrl } from './data.js';
+import { loadBook, getBook, importPgnText, guessUser, canReachApi, fetchProfile, fetchAllGames, fetchRecent, fetchMirror, monthPgnUrl, SYNC_LOG } from './data.js';
 import { computeInsights, buildPlan, TCLASS, TERM, AREA } from './insights.js';
 import { openingLessons, repertoire } from './openings.js';
 import { explainMistake, punish } from './explain.js';
 import { initOpenings, openingsView, dueCount } from './repertoire.js';
 import { computeWhen } from './when.js';
 import { initLearn, learnView } from './learn.js';
+const APP_VER = '2026-12-23b';
 import { initTrain, botView, puzzlesView, navButtons, bindNavKeys } from './train.js';
 
 const DEFAULT_PREFS = { ui: 'dark', theme: 'green', coords: true, legal: true, anim: 200, sound: true, vol: 0.7, icons: true, arrows: true, evalbar: true, depth: 14, autoflip: true, lines: 2, premove: true };
@@ -127,17 +128,25 @@ async function syncNow(quiet) {
   const btn = $('#syncBtn'), lab = $('#syncTxt');
   S.syncing = true; btn.hidden = false; btn.classList.add('spin'); lab.textContent = 'أحدّث…';
   try {
+    // مصدرين: chess.com مباشرة من متصفحك، ونسخة GitHub (تتحدث كل ١٠ دقايق). نستعمل اللي يرد
     if (!S.apiOk) S.apiOk = await canReachApi(S.user);
-    if (!S.apiOk) {
+    const [direct, mirror] = await Promise.all([
+      S.apiOk ? fetchRecent(S.user, !quiet).catch(() => null) : null,
+      fetchMirror(S.user).catch(() => null),
+    ]);
+    if (!direct && !mirror) {
       const claude = /claude\.ai|claudeusercontent/.test(location.hostname) || location.hostname.includes('artifact');
       lab.textContent = claude ? 'التحديث التلقائي في رابط GitHub بس' : 'chess.com ما رد، بحاول بعدين';
       btn.title = claude ? 'افتح muhannad-create.github.io/qudurati عشان التحديث التلقائي' : 'اضغط عشان تحاول مرة ثانية';
-      btn.classList.remove('spin'); return;
+      if (!quiet) toast('ما قدرت أوصل chess.com. جرّب بعد شوي.');
+      return;
     }
     const have = new Set(S.games.map(g => g.id));
-    const { games, stats } = await fetchRecent(S.user, !quiet);
+    const games = [...(direct?.games || []), ...(mirror?.games || [])];
+    const stats = direct?.stats || mirror?.stats;
     if (stats) { S.stats = stats; idb.set('stats:' + S.user.toLowerCase(), stats); }
-    const fresh = games.filter(g => !have.has(g.id));
+    const fm = new Map(); for (const g of games) if (!have.has(g.id)) fm.set(g.id, g);
+    const fresh = [...fm.values()];
     S.lastSync = Date.now();
     if (fresh.length) {
       mergeGames(fresh); await saveGames();
@@ -1111,6 +1120,10 @@ function prefs(v) {
         <p class="small mute">إذا عندك ملفات صوت تحبها (mp3 أو wav أو ogg)، ارفعها هني وتشتغل بدل الأصوات الأساسية. تنحفظ في متصفحك بس.</p>
         <div class="sndup">${Object.entries(SOUND_KINDS).map(([k, t]) => `<div class="field"><label>${t}</label><span><input type="file" accept="audio/*" data-up="${k}" hidden><button type="button" class="ghost sm" data-pick="${k}">${hasCustom(k) ? 'غيّر الملف' : 'ارفع ملف'}</button>${hasCustom(k) ? `<button type="button" class="ghost sm" data-clr="${k}">رجّع الأساسي</button>` : ''}</span></div>`).join('')}</div>
       </details>
+      <h2 style="margin-top:24px">التحديث من chess.com</h2>
+      <p class="small mute">إذا لعبت مباراة وما طلعت، اضغط «جرّب الحين» وصوّر لي اللي يطلع تحت.</p>
+      <div class="row"><button type="button" class="ghost sm" id="diagGo">جرّب الحين</button><button type="button" class="ghost sm" id="diagCopy">انسخ</button></div>
+      <pre class="diag" id="diag"></pre>
       <h2 style="margin-top:24px">المحرك</h2>
       ${select('depth', 'عمق التحليل', [[10, '10 (سريع)'], [12, '12'], [14, '14 (موصى به)'], [16, '16'], [18, '18 (بطيء وأدق)']])}
       ${select('lines', 'عدد خطوط المحرك', [[1, '1'], [2, '2'], [3, '3']])}
@@ -1138,6 +1151,20 @@ function prefs(v) {
     await idb.set('snd:' + inp.dataset.up, buf); play(inp.dataset.up); route();
   }));
   $$('[data-clr]', v).forEach(bn => (bn.onclick = async () => { await setCustomSound(bn.dataset.clr, null); await idb.set('snd:' + bn.dataset.clr, null); route(); }));
+  const diag = () => {
+    const last = S.games[0];
+    $('#diag').textContent = [
+      `نسخة الموقع: ${APP_VER}`,
+      `الحساب: ${S.user || '—'}${S.demo ? ' (تجريبي)' : ''} · الاتصال بـ chess.com: ${S.apiOk ? 'شغال' : S.apiOk === false ? 'ما يرد' : 'ما انفحص'}`,
+      `آخر مباراة عندي: ${last ? `${new Date(last.end).toLocaleString('en-GB')} ضد ${last.opp} (${last.tclass})` : '—'}`,
+      `آخر تحديث: ${S.lastSync ? new Date(S.lastSync).toLocaleTimeString('en-GB') : 'ما صار'}`,
+      '— الطلبات —',
+      ...SYNC_LOG.slice(-12).map(x => `${new Date(x.t).toLocaleTimeString('en-GB')}  ${x.url}  →  ${x.what}`),
+    ].join('\n');
+  };
+  diag();
+  $('#diagGo').onclick = async () => { $('#diag').textContent = 'أحدّث…'; S.apiOk = null; await syncNow(false); diag(); };
+  $('#diagCopy').onclick = () => { navigator.clipboard?.writeText($('#diag').textContent).then(() => toast('انتسخ')); };
 }
 
 // ———————————————————— ربط الحساب ————————————————————
