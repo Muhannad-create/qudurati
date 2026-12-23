@@ -242,29 +242,53 @@ function bars(rows) { // rows: [{label, value 0..100, text, color}]
   return `<div class="bars">${rows.map(r => `<div class="bar"><span>${r.label}</span><div class="meter"><i style="width:${Math.max(0, Math.min(100, r.value || 0))}%;${r.color ? `background:${r.color}` : ''}"></i></div><span class="v">${r.text}</span></div>`).join('')}</div>`;
 }
 
-// مخطط التقييم عبر الزمن
-function ratingChart(el, byClass) {
-  const draw = () => {
-    const W = el.clientWidth || 600, H = 240, P = { l: 44, r: 12, t: 12, b: 26 };
-    const series = Object.entries(byClass).filter(([, v]) => v.series.length > 1);
-    if (!series.length) { el.innerHTML = `<text x="${W / 2}" y="${H / 2}" text-anchor="middle">ما في بيانات كافية</text>`; return; }
-    const pts = series.flatMap(([, v]) => v.series);
-    const t0 = Math.min(...pts.map(p => p.t)), t1 = Math.max(...pts.map(p => p.t));
-    let v0 = Math.min(...pts.map(p => p.v)), v1 = Math.max(...pts.map(p => p.v));
-    const pad = Math.max(20, (v1 - v0) * 0.1); v0 = Math.floor((v0 - pad) / 50) * 50; v1 = Math.ceil((v1 + pad) / 50) * 50;
-    const x = t => P.l + ((t - t0) / (t1 - t0 || 1)) * (W - P.l - P.r);
-    const y = v => H - P.b - ((v - v0) / (v1 - v0 || 1)) * (H - P.t - P.b);
-    const step = Math.max(50, Math.round((v1 - v0) / 4 / 50) * 50);
-    let grid = '';
-    for (let v = v0; v <= v1; v += step) grid += `<line x1="${P.l}" x2="${W - P.r}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".12"/><text x="${P.l - 8}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
-    const months = []; const d = new Date(t0); d.setDate(1); d.setMonth(d.getMonth() + 1);
-    while (d.getTime() <= t1) { months.push(d.getTime()); d.setMonth(d.getMonth() + Math.max(1, Math.ceil((t1 - t0) / 2.6e9 / 6))); }
-    grid += months.map(t => { const dd = new Date(t); return `<text x="${x(t)}" y="${H - 6}" text-anchor="middle">${dd.getMonth() + 1}/${String(dd.getFullYear()).slice(2)}</text>`; }).join('');
-    const lines = series.map(([k, v]) => `<polyline fill="none" stroke="${TC_COLOR[k]}" stroke-width="2.5" stroke-linejoin="round" points="${v.series.map(p => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ')}"/><circle cx="${x(v.series.at(-1).t)}" cy="${y(v.series.at(-1).v)}" r="4" fill="${TC_COLOR[k]}"/>`).join('');
-    el.setAttribute('viewBox', `0 0 ${W} ${H}`);
-    el.innerHTML = grid + lines;
-  };
-  const ro = new ResizeObserver(draw); ro.observe(el); cleanup.push(() => ro.disconnect());
+// مخطط التقييم: رسم مستقل لكل نوع وقت، وكل رسم بمقياسه
+const RANGES = [['3m', '٣ شهور', 91], ['1y', 'سنة', 365], ['all', 'الكل', 0]];
+function ratingCharts(box, byClass) {
+  const order = ['rapid', 'blitz', 'bullet', 'daily'];
+  const kinds = order.filter(k => byClass[k]?.series.length >= (k === 'daily' ? 10 : 2));
+  const rng = ls.get('rRange', 'all');
+  if (!kinds.length) { box.innerHTML = '<p class="mute">ما في بيانات كافية.</p>'; return; }
+  const days = RANGES.find(r => r[0] === rng)?.[2] || 0;
+  box.innerHTML = kinds.map(k => `<div class="rc" data-k="${k}"><div class="rchead"><b style="color:${TC_COLOR[k]}">${TCLASS[k]}</b><span class="rcnum"></span></div><svg class="chart sm"></svg></div>`).join('');
+  for (const k of kinds) {
+    const el = $(`.rc[data-k="${k}"]`, box), svg = $('svg', el);
+    const all = byClass[k].series, tEnd = all.at(-1).t;
+    let sr = days ? all.filter(p => p.t >= tEnd - days * 864e5) : all;
+    if (sr.length < 2) sr = all.slice(-2);
+    const first = sr[0].v, last = sr.at(-1).v, peak = Math.max(...sr.map(p => p.v)), d = last - first;
+    $('.rcnum', el).innerHTML = `<b>${S.stats?.[k] ?? last}</b> <span class="${d >= 0 ? 'win' : 'loss'}">${d >= 0 ? '+' : ''}${d}</span> <span class="mute small">· أعلى ${peak} · ${sr.length} مباراة</span>`;
+    const draw = () => {
+      const W = svg.clientWidth || 600, H = 170, P = { l: 44, r: 12, t: 10, b: 24 };
+      const t0 = sr[0].t, t1 = tEnd;
+      let v0 = Math.min(...sr.map(p => p.v)), v1 = peak;
+      const pad = Math.max(15, (v1 - v0) * 0.12); v0 = Math.floor((v0 - pad) / 25) * 25; v1 = Math.ceil((v1 + pad) / 25) * 25;
+      const x = t => P.l + ((t - t0) / (t1 - t0 || 1)) * (W - P.l - P.r);
+      const y = v => H - P.b - ((v - v0) / (v1 - v0 || 1)) * (H - P.t - P.b);
+      const step = [25, 50, 100, 200].find(s => (v1 - v0) / s <= 4) || 250;
+      let g = '';
+      for (let v = Math.ceil(v0 / step) * step; v <= v1; v += step) g += `<line x1="${P.l}" x2="${W - P.r}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".1"/><text x="${P.l - 8}" y="${y(v) + 4}" text-anchor="end">${v}</text>`;
+      const span = t1 - t0, n = Math.max(2, Math.min(6, Math.floor(W / 110)));
+      for (let i = 0; i <= n; i++) { const t = t0 + span * i / n, dd = new Date(t); g += `<text x="${x(t)}" y="${H - 5}" text-anchor="${i === 0 ? 'start' : i === n ? 'end' : 'middle'}">${span < 120 * 864e5 ? `${dd.getDate()}/${dd.getMonth() + 1}` : `${dd.getMonth() + 1}/${String(dd.getFullYear()).slice(2)}`}</text>`; }
+      const pts = sr.map(p => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
+      const c = TC_COLOR[k];
+      g += `<polygon fill="${c}" opacity=".12" points="${x(t0)},${H - P.b} ${pts} ${x(t1)},${H - P.b}"/><polyline fill="none" stroke="${c}" stroke-width="2.2" stroke-linejoin="round" points="${pts}"/><circle cx="${x(t1)}" cy="${y(last)}" r="4" fill="${c}"/>`;
+      g += `<g class="hov" style="display:none"><line y1="${P.t}" y2="${H - P.b}" stroke="currentColor" opacity=".35"/><circle r="4" fill="${c}" stroke="#fff" stroke-width="1.5"/><text class="tip" y="${P.t + 12}"></text></g>`;
+      svg.setAttribute('viewBox', `0 0 ${W} ${H}`); svg.innerHTML = g;
+      const hov = $('.hov', svg);
+      svg.onpointermove = e => {
+        const r = svg.getBoundingClientRect(), mx = (e.clientX - r.left) * W / r.width;
+        let best = sr[0]; for (const p of sr) if (Math.abs(x(p.t) - mx) < Math.abs(x(best.t) - mx)) best = p;
+        const px = x(best.t), dd = new Date(best.t);
+        hov.style.display = ''; $('line', hov).setAttribute('x1', px); $('line', hov).setAttribute('x2', px);
+        $('circle', hov).setAttribute('cx', px); $('circle', hov).setAttribute('cy', y(best.v));
+        const tip = $('.tip', hov); tip.textContent = `${best.v} · ${dd.getDate()}/${dd.getMonth() + 1}/${dd.getFullYear()}`;
+        tip.setAttribute('x', px > W / 2 ? px - 8 : px + 8); tip.setAttribute('text-anchor', px > W / 2 ? 'end' : 'start');
+      };
+      svg.onpointerleave = () => (hov.style.display = 'none');
+    };
+    const ro = new ResizeObserver(draw); ro.observe(svg); cleanup.push(() => ro.disconnect());
+  }
 }
 
 // ———————————————————— لوحتي ————————————————————
@@ -299,8 +323,8 @@ function home(v) {
   </section>
 
   <section class="sec card">
-    <div class="spread"><h2>تطور تقييمك</h2><div class="legend">${tcs.map(([k]) => `<span><i style="background:${TC_COLOR[k]}"></i>${TCLASS[k]}</span>`).join('')}</div></div>
-    <svg class="chart" id="rchart"></svg>
+    <div class="spread"><h2>تطور تقييمك</h2><div class="chips" id="rrange">${RANGES.map(([k, t]) => `<button type="button" class="chip" data-r="${k}" aria-pressed="${ls.get('rRange', 'all') === k}">${t}</button>`).join('')}</div></div>
+    <div id="rcharts" class="rcharts"></div>
   </section>
 
   <section class="sec grid g2">
@@ -330,7 +354,8 @@ function home(v) {
   const lm = r?.moves.at(-1);
   b.show(c.fen(), { interactive: false, lastMove: lm ? [lm.from, lm.to] : undefined, icon: lm ? { sq: lm.to, cls: lm.cls } : null });
   b.setEvalBar(null, true);
-  ratingChart($('#rchart'), IA.byClass);
+  ratingCharts($('#rcharts'), IA.byClass);
+  $$('#rrange .chip').forEach(c => (c.onclick = () => { ls.set('rRange', c.dataset.r); $$('#rrange .chip').forEach(x => x.setAttribute('aria-pressed', x === c)); ratingCharts($('#rcharts'), IA.byClass); }))
   $$('tr[data-id]', v).forEach(tr => (tr.onclick = () => openGame(tr.dataset.id)));
   $('#an10').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).slice(0, 10).map(g => g.id));
   $('#anAll').onclick = () => enqueue(S.games.filter(g => !S.analyses[g.id]).map(g => g.id));

@@ -242,21 +242,24 @@ function treeView(T) {
 }
 
 // ———————————————————— التدريب (تكرار متباعد) ————————————————————
+// التدريب بالخطوط: تلعب الافتتاح كامل من أوله، والخصم يرد مثل ما ردوا عليك، والمواقف اللي غلطت فيها تنحسب بطاقات في الطريق
+const EXTRA = 3; // نقلات تكمل فيها بعد آخر موقف تدريب
 function trainView(T) {
   const S = X.S;
   const filter = ls.get('opFilter', null);
   const pool = filter ? T.cards.filter(c => c.color === filter.color && filter.path.every((s, i) => c.path[i] === s)) : T.cards;
   const D = deck(pool);
-  // مع الفلتر: كل بطاقات الخط (مو بس المستحقة)
   let queue = filter ? [...D.due, ...pool.filter(c => !D.due.includes(c))].slice(0, 20) : [...D.due, ...D.newList];
-  const board = new Board($('#ob'), { ...S.prefs, evalbar: true }, { onUserMove: tryMove });
-  board.setEvalBar(null, true);
-  const cardEval = () => { const E = engineInfo(T.trees[C.color].get(fenKey(C.fen)), C.color); if (E) board.setEvalBar(E.line); };
-  let C = null, hist = [], cur = 0, state = 'idle', tries = 0, done = 0, firstOk = 0, gen = 0;
   const total = queue.length;
+  const board = new Board($('#ob'), { ...S.prefs, evalbar: true }, { onUserMove: onMove });
+  board.setEvalBar(null, true);
   const st = srsGet();
+  const eng = () => X.getLive();
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  let L = null, c = null, hist = [], cur = 0, state = 'idle', gen = 0, done = 0, firstOk = 0, lineNo = 0;
+  const graded = new Set();
 
-  const head = () => `
+  $('#obody').innerHTML = `
     <div class="card">
       ${filter ? `<p style="margin:0 0 8px"><span class="ktag">خط: <bdi dir="ltr">${esc(lineText(filter.path) || (filter.color === 'w' ? 'بالأبيض' : 'بالأسود'))}</bdi></span> <button type="button" class="ghost sm" id="clrF">كل الخطوط</button></p>` : ''}
       <div class="stats3">
@@ -268,124 +271,205 @@ function trainView(T) {
       <p class="small mute" id="oc" style="margin:6px 0 0"></p>
     </div>
     <div class="coach" id="ocoach"></div>
-    <div class="row btnrow" id="obtns"></div>`;
-  $('#obody').innerHTML = head() + `<details class="card" style="margin-top:12px"><summary style="cursor:pointer;font-weight:700">كيف يشتغل التدريب؟</summary><p class="small">كل بطاقة موقف من مبارياتك الرابيد ودورك تلعب. إذا حليتها صح من أول مرة، ترجع لك بعد ١ ثم ٣ ثم ٧ ثم ١٦ ثم ٣٥ يوم. إذا غلطت، ترجع من الصفر. كل يوم ${NEW_PER_DAY} بطاقات جديدة بالأكثر، والأولوية لأحدث غلطاتك.</p></details>`;
+    <div class="row btnrow" id="obtns"></div>
+    <div class="moves" id="omv" style="margin-top:10px"></div>
+    <details class="card" style="margin-top:12px"><summary style="cursor:pointer;font-weight:700">كيف يشتغل التدريب؟</summary><p class="small">تلعب الافتتاح كامل من أوله بنقلاتك أنت، والخصم يرد بأكثر نقلة لعبوها ضدك في مبارياتك الرابيد. المواقف اللي غلطت فيها قبل هي «بطاقات»: إذا لعبتها صح من أول مرة ترجع لك بعد ١ ثم ٣ ثم ٧ ثم ١٦ ثم ٣٥ يوم، وإذا غلطت ترجع بكرة. بعد آخر بطاقة في الخط تكمل ${EXTRA} نقلات زيادة عشان تعرف الخطة. كل يوم ${NEW_PER_DAY} بطاقات جديدة بالأكثر.</p></details>`;
   if ($('#clrF')) $('#clrF').onclick = () => { ls.set('opFilter', null); X.go('openings'); };
-
+  const buttons = html => { $('#obtns').innerHTML = html; };
+  const coach = html => { $('#ocoach').innerHTML = html; };
   function counter() {
     $('#om').style.width = pct(done, total) + '%';
-    $('#oc').textContent = total ? `البطاقة ${Math.min(done + 1, total)} من ${total} · صح من أول مرة ${firstOk}` : '';
+    $('#oc').textContent = total ? `الخط ${lineNo} · خلصت ${done} من ${total} بطاقة · صح من أول مرة ${firstOk}` : '';
   }
-  function buttons(html) { $('#obtns').innerHTML = html; }
-
-  function load() {
-    gen++; tries = 0; state = 'play'; board.setEvalBar(null, true);
-    C = queue[0];
-    if (!C) return finished();
-    board._shown = false; board.flip(cgColor(C.color));
-    // نوريك آخر نقلتين قبل الموقف عشان تعرف وين أنت
-    const c = new Chess(); hist = [{ fen: c.fen() }];
-    for (const s of C.path) { const m = c.move(s); hist.push({ fen: c.fen(), last: [m.from, m.to], san: m.san }); }
-    cur = Math.max(0, hist.length - 2);
-    render(true);
-    const g = gen;
-    if (hist.length > 1) setTimeout(() => { if (g === gen && state === 'play') { cur = hist.length - 1; render(); const h = hist[cur]; const cc = new Chess(hist[cur - 1].fen); const m = cc.move(h.san); moveSound(m, cc); } }, 500);
-    const s = st[C.key];
-    const isNew = !s;
-    const recentErr = C.lastErr && Date.now() - C.lastErr < 14 * DAY;
-    const errTxt = C.errN ? `غلطت هني ${C.errN} ${C.errN === 1 ? 'مرة' : 'مرات'}${C.lastErr ? `، آخرها ${fmtDate(C.lastErr)}` : ''}.` : `وصلت هالموقف ${C.n} مرات.`;
-    $('#ocoach').innerHTML = `<div><b>دورك بـ${sideAr(C.color)}: وش تلعب؟</b><span>${nota(lineText(C.path))}</span><span class="small mute" style="display:block;margin-top:4px">${C.name ? `<bdi dir="ltr">${esc(C.name)}</bdi> · ` : ''}${errTxt}</span><div style="margin-top:6px">${isNew ? '<span class="ktag">جديدة</span>' : `<span class="ktag">مراجعة · صندوق ${s.box}</span>`}${recentErr ? '<span class="ktag no">غلطة جديدة</span>' : ''}</div></div>`;
-    buttons(`<button type="button" class="ghost" id="ohint">تلميح</button><button type="button" class="ghost" id="oshow">ما أعرف، وريني</button>`);
-    $('#ohint').onclick = () => { if (state !== 'play') return; tries++; cur = hist.length - 1; render(); board.cg.setAutoShapes([{ orig: C.best.slice(0, 2), brush: 'yellow' }]); };
-    $('#oshow').onclick = () => { if (state !== 'play') return; tries = 9; wrong(null); };
-    counter();
+  function moves() {
+    const h = c.history();
+    $('#omv').innerHTML = h.map((s, i) => `${i % 2 === 0 ? `<span class="n">${i / 2 + 1}.</span>` : ''}<button type="button" data-i="${i + 1}"${i + 1 === cur ? ' class="cur"' : ''}>${esc(s)}</button>`).join('');
   }
+  $('#omv').onclick = e => { const i = e.target.closest('button')?.dataset.i; if (i) { cur = +i; render(); } };
+  const tree = () => T.trees[L.color];
+  const mineAt = p => (p % 2 === 0) === (L.color === 'w');
+  const cardAt = fen => queue.find(q => q.color === L.color && q.key === L.color + '|' + fenKey(fen));
+  const toMove = u => ({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] });
+  function push(m) { hist.push({ fen: c.fen(), last: [m.from, m.to] }); }
   function render(instant) {
     const h = hist[cur];
     const live = cur === hist.length - 1 && (state === 'play' || state === 'redo');
-    board.show(h.fen, { lastMove: h.last, interactive: live, onlyColor: cgColor(C.color), instant });
+    board.show(h.fen, { lastMove: h.last, interactive: live, onlyColor: cgColor(L.color), instant });
+    if (c) moves();
   }
-  async function tryMove(mv, chess) {
-    if (state !== 'play' && state !== 'redo') return;
-    const uci = uciOf(mv);
-    if (state === 'redo') {
-      if (uci === C.best || C.ok.includes(uci)) { play('correct'); state = 'answered'; showAnswer(true); }
-      else { play('wrong'); toast('النقلة اللي على اللوحة بالسهم الأخضر'); setTimeout(() => render(), 500); }
-      return;
+
+  function startLine() {
+    gen++; state = 'idle'; board.setEvalBar(null, true);
+    const Dc = queue[0]; if (!Dc) return finished();
+    lineNo++;
+    L = { color: Dc.color, target: Dc, path: Dc.path, uci: [], start: 0, off: false, extra: EXTRA, own: 0, ownOk: 0, cards: 0, cardsOk: 0, fb: '', name: Dc.name };
+    // نبدأ من أول الافتتاح، إلا إذا في الطريق غلطة منك (مو بطاقة): نبدأ بعدها عشان نوصل للبطاقة
+    const t = new Chess();
+    for (let i = 0; i < Dc.path.length; i++) {
+      const fen = t.fen(), m = t.move(Dc.path[i]); L.uci.push(uciOf(m));
+      if (mineAt(i)) { const E = engineInfo(tree().get(fenKey(fen)), L.color); if (E && !E.ok.includes(uciOf(m))) L.start = i + 1; }
     }
-    let good = C.ok.includes(uci), loss = 0;
-    if (!good) {
-      // يمكن نقلة ثانية زينة: نسأل المحرك
+    board._shown = false; board.flip(cgColor(L.color));
+    c = new Chess(); hist = [{ fen: c.fen() }];
+    for (let i = 0; i < L.start; i++) push(c.move(L.path[i]));
+    cur = hist.length - 1; render(true);
+    coach(`<div><b>خط جديد بـ${sideAr(L.color)}</b><span>${L.start ? `نبدأ بعد ${nota(lineText(L.path.slice(0, L.start)))}. ` : ''}العب نقلاتك لين نهاية الافتتاح، والخصم يرد مثل ما ردوا عليك في مبارياتك.</span></div>`);
+    buttons(`<button type="button" class="ghost" id="oskipL">تخطّ الخط</button>`); $('#oskipL').onclick = lineDone;
+    counter();
+    const g = gen; setTimeout(() => g === gen && step(), 700);
+  }
+
+  async function step() {
+    const g = gen, p = c.history().length;
+    if ((L.off && L.extra <= 0) || p >= MAX_PLY + 6 || c.isGameOver()) return lineDone();
+    if (mineAt(p)) return awaitUser();
+    let san = null, note = '';
+    if (!L.off && p < L.path.length) san = L.path[p];
+    else {
+      const node = tree().get(fenKey(c.fen()));
+      const opp = node ? Object.values(node.moves).filter(m => !m.mine).sort((a, b) => b.n - a.n) : [];
+      if (opp.length) { san = opp[0].san; note = `أكثر رد ضدك (${opp[0].n} من ${opp.reduce((s, m) => s + m.n, 0)})`; }
+      else {
+        const r = await eng().analyze(c.fen(), { depth: 12, maxTime: 1200 }); if (g !== gen) return;
+        const u = r.lines[0]?.pv?.[0] || r.best; if (!u) return lineDone();
+        san = pvToSan(c.fen(), [u], 1)[0]; note = 'رد المحرك';
+      }
+    }
+    await sleep(380); if (g !== gen) return;
+    const m = c.move(san); push(m); cur = hist.length - 1; render(); moveSound(m, c);
+    L.lastOpp = note ? `الخصم لعب ${m.san}: ${note}.` : '';
+    step();
+  }
+
+  function awaitUser() {
+    const fen = c.fen(), p = c.history().length;
+    const card = cardAt(fen);
+    const E = engineInfo(tree().get(fenKey(fen)), L.color);
+    const pathUci = !L.off && p < L.path.length ? L.uci[p] : null;
+    L.exp = { fen, p, card, E, pathUci, tries: 0, pre: (!card && !E) ? eng().analyze(fen, { depth: 13, maxTime: 1500 }) : null };
+    state = 'play'; render();
+    const tags = card ? `<span class="ktag no">موقف غلطت فيه ${card.errN ? `${card.errN} ${card.errN === 1 ? 'مرة' : 'مرات'}` : 'قبل'}</span>` : L.off ? `<span class="ktag">تكملة: ${EXTRA - L.extra + 1} من ${EXTRA}</span>` : '';
+    coach(`<div>${L.fb}<b>دورك: نقلة ${Math.floor(p / 2) + 1}</b>${L.lastOpp ? `<span class="small mute">${nota(L.lastOpp)}</span>` : ''}${tags ? `<div style="margin-top:6px">${tags}</div>` : ''}</div>`);
+    buttons(`<button type="button" class="ghost" id="ohint">تلميح</button><button type="button" class="ghost" id="oshow">ما أعرف، وريني</button><button type="button" class="ghost" id="oskipL">تخطّ الخط</button>`);
+    $('#ohint').onclick = async () => { if (state !== 'play') return; L.exp.tries++; const b = await bestOf(L.exp); cur = hist.length - 1; render(); if (b) board.cg.setAutoShapes([{ orig: b.best.slice(0, 2), brush: 'yellow' }]); };
+    $('#oshow').onclick = () => { if (state === 'play') wrongAt(null, 0); };
+    $('#oskipL').onclick = lineDone;
+  }
+  async function bestOf(x) {
+    if (x.card) return { best: x.card.best, pv: x.card.pv, ok: x.card.ok };
+    if (x.E) return { best: x.E.best, pv: x.E.line.pv, ok: x.E.ok };
+    const r = await x.pre; const l = r?.lines?.[0]; return l?.pv?.[0] ? { best: l.pv[0], pv: l.pv, ok: [l.pv[0]], top: moverPct(l, L.color) } : null;
+  }
+
+  async function onMove(mv, chess) {
+    if (state !== 'play' && state !== 'redo') return;
+    const x = L.exp, uci = uciOf(mv), g = gen;
+    if (state === 'redo') {
+      if (x.okList.includes(uci)) { play('correct'); return accept(uci, true); }
+      play('wrong'); toast('العب النقلة اللي بالسهم الأخضر'); setTimeout(() => render(), 450); return;
+    }
+    const okList = x.card ? x.card.ok : x.E ? x.E.ok : [];
+    let ok = okList.includes(uci) || (!x.card && uci === x.pathUci), loss = 0, after = null;
+    if (!ok) {
       state = 'check';
-      $('#ocoach').querySelector('b').textContent = 'أشيك على نقلتك…';
-      const g = gen;
-      const eng = X.getLive(); eng.stop();
-      const r = await eng.analyze(chess.fen(), { depth: 13, maxTime: 2000 });
-      if (g !== gen) return;
-      const ref = engineInfo(T.trees[C.color].get(fenKey(C.fen)), C.color);
-      loss = Math.max(0, (ref?.top ?? 50) - moverPct(r.lines[0], C.color));
-      good = loss <= 3;
+      $('#ocoach b').textContent = 'أشيك على نقلتك…';
+      const b = await bestOf(x); if (g !== gen) return;
+      const top = x.card ? engineInfo(tree().get(fenKey(x.fen)), L.color)?.top : x.E ? x.E.top : b?.top;
+      const r = await eng().analyze(chess.fen(), { depth: 13, maxTime: 2000 }); if (g !== gen) return;
+      after = r.lines[0]; loss = Math.max(0, (top ?? 50) - moverPct(after, L.color)); ok = loss <= 3;
       state = 'play';
     }
-    if (good) { play('correct'); grade(tries === 0); state = 'answered'; showAnswer(false, uci !== C.best ? mv.san : null); }
-    else wrong(mv, loss);
+    if (ok) { play('correct'); return accept(uci, false, after); }
+    wrongAt(mv, loss);
   }
-  function wrong(mv, loss) {
-    if (mv) play('wrong');
-    grade(false);
-    state = 'redo';
-    cur = hist.length - 1; render();
-    board.cg.setAutoShapes([{ orig: C.best.slice(0, 2), dest: C.best.slice(2, 4), brush: 'green' }]);
-    const played = C.top && !C.topOk && C.avgLoss >= 5 ? `<span class="why">في مبارياتك تلعب ${nota(C.top.san)} (${C.top.n} مرات) وتخسر تقريباً ${Math.round(C.avgLoss)}%.</span>` : '';
-    $('#ocoach').innerHTML = `${mv ? classIcon('mistake') : ''}<div><b style="color:${mv ? CLASSES.mistake.color : 'inherit'}">${mv ? `مو ${nota(mv.san)}${loss ? ` (−${Math.round(loss)}%)` : ''}` : 'الجواب'}</b><span class="why best">الصح ${nota(C.bestSan)}: ${nota(lineText(pvToSan(C.fen, C.pv, 5), C.ply))}</span>${played}<span class="mute">العب ${nota(C.bestSan)} على اللوحة عشان تثبت في راسك.</span></div>`;
-    buttons(`<button type="button" class="ghost" id="oskip">التالي</button>`);
-    $('#oskip').onclick = next;
-  }
-  let graded = false;
-  function grade(ok) {
-    if (graded) return; graded = true; logAct('srs');
+
+  function gradeCard(C, ok) {
+    if (graded.has(C.key)) return; graded.add(C.key); logAct('srs');
     const s = st[C.key] || { box: 0, ok: 0, bad: 0 };
     const wasNew = !st[C.key];
-    if (ok) { s.box = Math.min(BOXES.length - 1, s.box + 1); s.ok++; firstOk++; }
+    if (ok) { s.box = Math.min(BOXES.length - 1, s.box + 1); s.ok++; firstOk++; L.cardsOk++; }
     else { s.box = 0; s.bad++; }
-    s.due = Date.now() + (ok ? BOXES[s.box] * DAY - 3600e3 : 10 * 60e3);
+    // الغلط يرجع بكرة (مو في نفس الجلسة)
+    s.due = Date.now() + (ok ? BOXES[s.box] * DAY : DAY) - 3600e3;
     s.last = Date.now();
     st[C.key] = s; ls.set('srs', st);
     if (wasNew) { const nd = ls.get('srsNew', { d: '', n: 0 }); ls.set('srsNew', nd.d === today() ? { d: nd.d, n: nd.n + 1 } : { d: today(), n: 1 }); }
-    // الغلط يرجع آخر الجلسة
-    if (!ok) queue.push(C);
+    queue = queue.filter(q => q !== C); done++; L.cards++;
+    counter();
   }
-  function showAnswer(afterRedo, altSan) {
-    cardEval();
-    const s = st[C.key];
-    const nextIn = s.box ? `ترجع لك بعد ${BOXES[s.box]} ${BOXES[s.box] === 1 ? 'يوم' : 'أيام'}` : 'بترجع لك آخر الجلسة';
-    $('#ocoach').innerHTML = `${classIcon('best')}<div><b style="color:${CLASSES.best.color}">${afterRedo ? 'تمام، ثبّتها' : altSan ? 'نقلة زينة' : 'صح!'}</b>${altSan ? `<span>${nota(altSan)} مقبولة، والمحرك يفضّل ${nota(C.bestSan)}.</span>` : ''}<span class="why best">الخطة: ${nota(lineText(pvToSan(C.fen, C.pv, 5), C.ply))}</span><span class="small mute">${nextIn}.</span></div>`;
-    buttons(`<button type="button" id="onext">التالي</button>`);
-    $('#onext').onclick = next; $('#onext').focus();
+
+  async function wrongAt(mv, loss) {
+    const x = L.exp; if (mv) play('wrong');
+    x.tries++;
+    if (x.card) gradeCard(x.card, false);
+    const b = await bestOf(x); if (!b) return accept(null);
+    x.okList = b.ok.includes(b.best) ? b.ok : [b.best, ...b.ok];
+    state = 'redo'; cur = hist.length - 1; render();
+    board.cg.setAutoShapes([{ orig: b.best.slice(0, 2), dest: b.best.slice(2, 4), brush: 'green' }]);
+    const bestSan = pvToSan(x.fen, [b.best], 1)[0];
+    const C = x.card;
+    const played = C && C.top && !C.topOk && C.avgLoss >= 5 ? `<span class="why">في مبارياتك تلعب ${nota(C.top.san)} (${C.top.n} مرات) وتخسر تقريباً ${Math.round(C.avgLoss)}%.</span>` : '';
+    coach(`${mv ? classIcon('mistake') : ''}<div><b style="color:${mv ? CLASSES.mistake.color : 'inherit'}">${mv ? `مو ${nota(mv.san)}${loss ? ` (−${Math.round(loss)}%)` : ''}` : 'الجواب'}</b><span class="why best">الصح ${nota(bestSan)}: ${nota(lineText(pvToSan(x.fen, b.pv, 5), x.p))}</span>${played}<span class="mute">العب ${nota(bestSan)} على اللوحة وكمّل الخط.</span></div>`);
+    buttons(`<button type="button" class="ghost" id="oauto">العبها عني</button>`);
+    $('#oauto').onclick = () => state === 'redo' && accept(b.best, true);
   }
-  function next() { queue.shift(); graded = false; done++; load(); }
+
+  function accept(uci, afterRedo, afterLine) {
+    const x = L.exp;
+    if (uci) {
+      L.own++; if (!afterRedo && x.tries === 0) L.ownOk++;
+      if (x.card) gradeCard(x.card, !afterRedo && x.tries === 0);
+    }
+    if (!uci) return lineDone();
+    const m = c.move(toMove(uci)); push(m); cur = hist.length - 1;
+    const wasOff = L.off;
+    if (!L.off && (x.p >= L.path.length || uciOf(m) !== L.uci[x.p])) { L.off = true; L.extra = EXTRA; }
+    else if (wasOff) L.extra--;
+    const child = tree().get(fenKey(c.fen()));
+    const ev = afterLine || (child?.ev ? unLine(child.ev[0]) : null);
+    if (ev) board.setEvalBar(ev);
+    state = 'busy'; render(); board.cg.setAutoShapes([]);
+    if (x.card && !afterRedo && x.tries === 0) {
+      const pv = x.card.pv; L.fb = `<span class="why best" style="display:block;margin-bottom:6px">✓ ${nota(m.san)} صح. الخطة: ${nota(lineText(pvToSan(x.fen, pv, 4), x.p))}</span>`;
+    } else L.fb = afterRedo ? '' : `<span class="small" style="color:${CLASSES.best.color};display:block;margin-bottom:4px">✓ ${esc(m.san)}</span>`;
+    const g = gen; setTimeout(() => g === gen && step(), 250);
+  }
+
+  function lineDone() {
+    gen++; state = 'answered';
+    if (queue[0] === L.target) queue.shift(); // ما وصلنا للبطاقة (خط ثاني): تبقى للمرة الجاية
+    const line = lineText(c.history());
+    const name = bookName(c.fen()) || L.name;
+    cur = hist.length - 1; render();
+    coach(`${classIcon(L.ownOk === L.own && L.own ? 'best' : 'good')}<div><b>خلصت الخط${L.own ? `: ${L.ownOk} من ${L.own} ${L.own > 2 && L.own < 11 ? 'نقلات' : 'نقلة'} صح من أول مرة` : ''}</b>${name ? `<span style="display:block"><bdi dir="ltr">${esc(name)}</bdi></span>` : ''}<span class="small" style="display:block" dir="ltr">${esc(line)}</span>${L.cards ? `<span class="small mute" style="display:block">بطاقات في هالخط: ${L.cardsOk} من ${L.cards} صح.</span>` : ''}</div>`);
+    buttons(queue.length ? `<button type="button" id="onext">الخط التالي</button>` : `<button type="button" id="onext">خلّص</button>`);
+    $('#onext').onclick = startLine; $('#onext').focus();
+    counter();
+  }
+
   function finished() {
     state = 'idle';
     const D2 = deck(T.cards);
     const nextDue = Object.values(srsGet()).map(s => s.due).filter(d => d > Date.now()).sort((a, b) => a - b)[0];
-    $('#ocoach').innerHTML = `<div><b>${total ? 'خلصت تدريب اليوم' : 'ما عندك شي اليوم'}</b><span>${total ? `حليت ${firstOk} من ${total} من أول مرة. ` : ''}${D2.learned} بطاقة ثابتة في راسك من ${D2.total}.${nextDue ? ` المراجعة الجاية ${fmtDate(nextDue)}.` : ''}</span></div>`;
+    coach(`<div><b>${total ? 'خلصت تدريب اليوم' : 'ما عندك شي اليوم'}</b><span>${total ? `حليت ${firstOk} من ${done} بطاقة من أول مرة. ` : ''}${D2.learned} بطاقة ثابتة في راسك من ${D2.total}.${nextDue ? ` المراجعة الجاية ${fmtDate(nextDue)}.` : ''}</span></div>`);
     buttons(`<a class="btn ghost" href="#openings" id="toTree">شوف الشجرة</a>${D2.fresh.length ? `<button type="button" id="more">زيدني ${Math.min(10, D2.fresh.length)} جديدة</button>` : ''}`);
     $('#toTree').onclick = e => { e.preventDefault(); ls.set('opTab', 'tree'); X.go('openings'); };
     if ($('#more')) $('#more').onclick = () => { ls.set('srsNew', { d: today(), n: Math.max(0, (ls.get('srsNew', {}).n || 0) - 10) }); X.go('openings'); };
     board.show(new Chess().fen(), { interactive: false });
+    $('#omv').innerHTML = '';
     counter();
   }
   function nav(k) {
-    if (!C) return;
+    if (!L) return;
     if (k === 'flip') { board.flip(); return render(); }
     cur = Math.max(0, Math.min(hist.length - 1, k === 'first' ? 0 : k === 'prev' ? cur - 1 : k === 'next' ? cur + 1 : hist.length - 1));
     render();
   }
   $('#nav').onclick = e => { const k = e.target.closest('button')?.dataset.k; if (k) nav(k); };
   bindNavKeys(nav);
-  const key = e => { if (e.key === 'Enter' && state === 'answered') next(); };
-  addEventListener('keydown', key); X.cleanup(() => removeEventListener('keydown', key));
-  load();
+  const key = e => { if (e.key === 'Enter' && state === 'answered') startLine(); };
+  addEventListener('keydown', key); X.cleanup(() => { removeEventListener('keydown', key); gen++; });
+  startLine();
 }
 
 // نقلة «بشرية» للبوت: وش لعبوا خصومك الحقيقيين (رابيد) في نفس الموقف ضدك

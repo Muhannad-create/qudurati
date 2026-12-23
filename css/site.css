@@ -338,3 +338,12 @@ a.wtask[href]:hover{background:var(--btn2)}
 .strikes{color:#fa412d}
 .vis{position:relative}
 .vtarget{position:absolute;inset:0;display:grid;place-items:center;font:800 clamp(60px,12vw,140px)/1 system-ui,sans-serif;color:#fff;text-shadow:0 4px 20px #000a;pointer-events:none;z-index:5;direction:ltr}
+
+/* رسوم التقييم المنفصلة */
+.rcharts{display:flex;flex-direction:column;gap:18px;margin-top:8px}
+.rc+.rc{border-top:1px solid var(--line,#ffffff14);padding-top:14px}
+.rchead{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.rchead>b{font-size:17px}
+.rcnum b{font-size:20px}
+.chart.sm{height:170px;touch-action:pan-y}
+.chart .tip{fill:var(--text,#fff);font-weight:700;font-size:13px}
