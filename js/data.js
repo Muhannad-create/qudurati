@@ -133,8 +133,10 @@ function fromApiGame(g, me) {
   return normalize(g.pgn, me, { url: g.url, end_time: g.end_time, time_control: g.time_control, time_class: g.time_class, rated: g.rated, accuracies: g.accuracies, term: code });
 }
 
-async function getJSON(url) {
-  const r = await fetch(url, { headers: { accept: 'application/json' } });
+// fresh: نتخطى كاش المتصفح (وكاش chess.com إذا bust) عشان المباراة اللي توها خلصت تطلع
+async function getJSON(url, fresh, bust) {
+  const u = bust ? url + (url.includes('?') ? '&' : '?') + '_=' + Date.now() : url;
+  const r = await fetch(u, { headers: { accept: 'application/json' }, cache: fresh ? 'no-cache' : 'default' });
   if (!r.ok) { const e = new Error('HTTP ' + r.status); e.status = r.status; throw e; }
   return r.json();
 }
@@ -170,11 +172,14 @@ export async function fetchAllGames(user, cache, onProgress) {
 }
 
 // آخر شهرين بس (للتحديث السريع بعد ما تلعب)
-export async function fetchRecent(user) {
+export async function fetchRecent(user, bust) {
   const u = user.toLowerCase();
-  const [{ archives }, st] = await Promise.all([getJSON(API + u + '/games/archives'), getJSON(API + u + '/stats').catch(() => null)]);
+  const [{ archives }, st] = await Promise.all([getJSON(API + u + '/games/archives', true, bust), getJSON(API + u + '/stats', true, bust).catch(() => null)]);
+  // الشهر الحالي حسب وقت chess.com (UTC): نضيفه حتى لو الأرشيف ما حدّث قائمته للحين
+  const now = new Date(), curUrl = `${API}${u}/games/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+  const urls = archives.slice(-2); if (!urls.includes(curUrl)) urls.push(curUrl);
   const games = [];
-  for (const url of archives.slice(-2)) { const { games: gs } = await getJSON(url); games.push(...gs.map(g => fromApiGame(g, user)).filter(Boolean)); }
+  for (const url of urls) { try { const { games: gs } = await getJSON(url, true, bust); games.push(...gs.map(g => fromApiGame(g, user)).filter(Boolean)); } catch (e) { if (url !== curUrl) throw e; } }
   let stats = null;
   if (st) { stats = {}; for (const k of ['bullet', 'blitz', 'rapid', 'daily']) { const x = st['chess_' + k]?.last?.rating; if (x) stats[k] = x; } }
   return { games, stats };

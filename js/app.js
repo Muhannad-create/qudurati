@@ -135,7 +135,7 @@ async function syncNow(quiet) {
       btn.classList.remove('spin'); return;
     }
     const have = new Set(S.games.map(g => g.id));
-    const { games, stats } = await fetchRecent(S.user);
+    const { games, stats } = await fetchRecent(S.user, !quiet);
     if (stats) { S.stats = stats; idb.set('stats:' + S.user.toLowerCase(), stats); }
     const fresh = games.filter(g => !have.has(g.id));
     S.lastSync = Date.now();
@@ -147,7 +147,12 @@ async function syncNow(quiet) {
       toast(`جبت ${fresh.length} مباراة جديدة. آخر وحدة ضد ${g.opp} (${{ win: 'فوز', loss: 'خسارة', draw: 'تعادل' }[g.res]}). جاري تحليلها…`, 5000);
       // ما نعيد رسم الصفحة بروحنا (يقطع عليك اللي تسويه). نطلع زر صغير بس
       freshPill(`${fresh.length} ${fresh.length === 1 ? 'مباراة جديدة' : 'مباريات جديدة'} · اعرض`);
-    } else if (!quiet) toast('ما في مباريات جديدة');
+    } else if (!quiet) {
+      const lastEnd = Math.max(0, ...games.map(g => g.end || 0));
+      const ago = lastEnd ? Math.round((Date.now() - lastEnd) / 60000) : null;
+      const agoTxt = ago == null ? '' : ago < 60 ? `قبل ${ago} دقيقة` : ago < 1440 ? `قبل ${Math.round(ago / 60)} ساعة` : fmtDate(lastEnd);
+      toast(`ما في مباريات جديدة. آخر مباراة وصلتني من chess.com كانت ${agoTxt}. إذا توك خلصت وحدة، chess.com أحياناً يتأخر دقايق، وبحدّث بروحي كل ٣ دقايق.`, 7000);
+    }
     lab.textContent = 'محدّث ' + new Date().toLocaleTimeString('ar', { hour: 'numeric', minute: '2-digit' });
   } catch (e) {
     lab.textContent = 'تعذّر التحديث';
@@ -295,7 +300,7 @@ function ratingCharts(box, byClass) {
 function home(v) {
   if (needData(v)) return;
   const IA = insights('all'), I = insights(), TC = curTc();
-  const tcs = Object.entries(IA.byClass).filter(([k]) => k !== 'daily').sort((a, b) => b[1].n - a[1].n);
+  const tcs = Object.entries(IA.byClass).filter(([k]) => k !== 'daily').sort((a, b) => (b[0] === 'rapid') - (a[0] === 'rapid') || b[1].n - a[1].n);
   const main = tcs[0];
   const last = S.games[0];
   const unanalyzed = S.games.filter(g => !S.analyses[g.id]).length;
